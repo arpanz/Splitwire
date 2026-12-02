@@ -222,6 +222,7 @@
       <span class="tab-pill" aria-hidden="true"></span>
       <button role="tab" type="button" data-tab="macos" aria-selected="true">macOS</button>
       <button role="tab" type="button" data-tab="windows" aria-selected="false">Windows</button>
+      <button role="tab" type="button" data-tab="linux" aria-selected="false">Linux</button>
       <button role="tab" type="button" data-tab="android" aria-selected="false">Android</button>
     </div>
     <div class="shots rv" style="--i:3">
@@ -233,6 +234,9 @@
       </div>
       <div class="shot-row" role="tabpanel" data-panel="shots:windows" hidden>
         <img src="screenshots/windows-panel-light.png" width="360" height="387" loading="lazy" alt="Windows tray panel: WARP off, bypass on, 3 of 6 test sites open">
+      </div>
+      <div class="shot-row" role="tabpanel" data-panel="shots:linux" hidden>
+        <img src="screenshots/linux-panel-light.png" width="360" height="387" loading="lazy" alt="Linux panel window: WARP off, bypass on, 3 of 6 test sites open">
       </div>
       <div class="shot-row is-phone" role="tabpanel" data-panel="shots:android" hidden>
         <img src="screenshots/android-setup-dark.png" width="540" height="1200" loading="lazy" alt="Android: accepting Cloudflare's terms, dark">
@@ -354,7 +358,7 @@
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5v9m0 0L4.5 7M8 10.5L11.5 7M2.5 13.5h11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
           Download for Linux
         </a>
-        <p class="dl-file mono"><span>Splitwire-linux-x64.tar.gz</span> · <span data-size="linux">5 MB</span> · <span data-tag>latest</span></p>
+        <p class="dl-file mono"><span>Splitwire-linux-x64.tar.gz</span> · <span data-size="linux">3.1 MB</span> · <span data-tag>latest</span></p>
         <p class="dl-req">x86_64 · Ubuntu 22.04+, Debian 12+, Fedora 39+ or similar · WebKitGTK 4.1</p>
         <p class="dl-warn"><span class="tag tag-warn">new</span> Linux is the newest port. CI builds it and self-tests it on Ubuntu (proxy settings, the bypass, installing WARP), but it hasn't been tried on a real filtered network yet.</p>
       </div>

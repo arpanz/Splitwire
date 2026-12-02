@@ -226,6 +226,12 @@ collapse to a summary.
   <img src="docs/screenshots/windows-panel-light.png" width="300" alt="Windows tray panel: WARP off, bypass on, 3 of 6 test sites open">
 </p>
 
+**Linux** (the same panel as a small window; captured by CI on Ubuntu).
+
+<p>
+  <img src="docs/screenshots/linux-panel-light.png" width="300" alt="Linux panel window: WARP off, bypass on, 3 of 6 test sites open">
+</p>
+
 **Android.** One tap to set up, then one switch. Settings has the Quick Settings tile, a home-screen
 shortcut and excluded apps.
 

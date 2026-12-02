@@ -23,7 +23,7 @@ const PLAT = {
            'SmartScreen? Click <b>More info → Run anyway</b>.',
            'Click the shield in the tray. No WARP yet? Click <b>Get Cloudflare WARP</b>, then accept its terms in WARP\'s app.',
            'Turn <b>WARP</b> on and wait for <b>WARP is on</b>. On a network that blocks WARP this can take up to 7 minutes.'] },
-  linux:   { name: 'Linux',   file: 'Splitwire-linux-x64.tar.gz', size: 5242880, label: 'Download for Linux', note: 'new',
+  linux:   { name: 'Linux',   file: 'Splitwire-linux-x64.tar.gz', size: 3209050, label: 'Download for Linux', note: 'new',
     extra: '<p>Easier: install from Terminal. It adds Splitwire to your apps and offers Cloudflare WARP.</p><div class="cmd"><code class="mono">curl -fsSL https://raw.githubusercontent.com/arpanz/Splitwire/main/install.sh | bash</code><button class="copy" type="button" data-copy="curl -fsSL https://raw.githubusercontent.com/arpanz/Splitwire/main/install.sh | bash" aria-label="Copy command"><span>Copy</span></button></div>',
     next: ['Unpack it and run <b>./install.sh</b> in the <b>Splitwire</b> folder. <b>Start here.png</b> shows every step in pictures.',
            'Splitwire\'s window opens. Later, find <b>Splitwire</b> in your apps.',
