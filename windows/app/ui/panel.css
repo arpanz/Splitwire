@@ -436,6 +436,8 @@ html.kbd .link:focus-visible { outline: 2px solid var(--text); outline-offset: 1
 .cmd { display: flex; align-items: flex-start; gap: 8px; margin-top: 6px; padding: 7px 9px; border-radius: 8px; background: var(--raised); }
 .cmd code { flex: 1; min-width: 0; font: 12px/16px var(--mono); word-break: break-all; user-select: all; -webkit-user-select: all; }
 .cmd .copy { flex: none; font-size: 12px; line-height: 16px; }
+.tray-note { margin: 0; padding: 0 8px; font-size: 12px; line-height: 16px; color: var(--text-2); }
+.tray-note[hidden] { display: none; }
 .foot .spacer { flex: 1; }
 .foot-btn {
   display: inline-flex;

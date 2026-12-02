@@ -1,5 +1,5 @@
-//! Health checks with curl.exe (built into Windows 10 1803+), hidden window, same exit-code
-//! mapping as macOS (`probe` in `../../Sources/Support.swift`).
+//! Health checks with curl.exe (built into Windows 10 1803+, hidden window; curl on Linux), same
+//! exit-code mapping as macOS (`probe` in `../../Sources/Support.swift`).
 
 use serde::Serialize;
 
@@ -119,8 +119,23 @@ pub fn fetch(url: &str) -> String {
     if code == 0 { out } else { String::new() }
 }
 
-/// Path of curl: "curl.exe" from System32 on Windows, /usr/bin/curl elsewhere.
-pub fn curl() -> &'static str { if cfg!(windows) { "curl.exe" } else { "/usr/bin/curl" } }
+/// Path of curl: "curl.exe" from System32 on Windows, /usr/bin/curl elsewhere (on Linux the
+/// first of /usr/bin/curl, /bin/curl, /usr/local/bin/curl that exists).
+pub fn curl() -> &'static str {
+    if cfg!(windows) {
+        "curl.exe"
+    } else if cfg!(target_os = "linux") {
+        static CURL: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+        CURL.get_or_init(|| {
+            ["/usr/bin/curl", "/bin/curl", "/usr/local/bin/curl"]
+                .into_iter()
+                .find(|p| std::path::Path::new(p).is_file())
+                .unwrap_or("/usr/bin/curl")
+        })
+    } else {
+        "/usr/bin/curl"
+    }
+}
 
 #[cfg(test)]
 mod tests {

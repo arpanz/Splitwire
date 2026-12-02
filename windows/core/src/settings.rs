@@ -1,4 +1,5 @@
-//! Settings and the saved proxy snapshot, as JSON files in %APPDATA%\Splitwire\.
+//! Settings and the saved proxy snapshot, as JSON files in %APPDATA%\Splitwire\ (Linux:
+//! $XDG_CONFIG_HOME/Splitwire, ~/.config/Splitwire).
 //! Writes are atomic (temp file + rename) and flushed: the snapshot must be on disk
 //! before any proxy setting changes, so a crash can always be undone.
 
@@ -16,7 +17,15 @@ pub const PAC_PORT: u16 = 19590;
 /// misbehaves on Windows, where the stack retransmits from the loss point). Group 4 is
 /// upstream ByeDPI's Windows fake recipe; last because fakes are the least stable path on
 /// Windows and only run for IPs where the others failed.
+#[cfg(not(target_os = "linux"))]
 pub const DEFAULT_FLAGS: &str = "--tlsrec 1+s -A torst,ssl_err --tlsrec 1:30:1+s -A torst,ssl_err --tlsrec 1+s --split 1+s --disorder 3+s -A torst,ssl_err --disorder 1 --fake -1";
+
+/// Linux default. Groups 1-3 match macOS (Linux retransmits a bare disorder the way it should).
+/// Group 4 is upstream ByeDPI's Linux fake recipe: a decoy with a TCP MD5 signature option,
+/// which servers drop but many filters read. Last, so it only runs for IPs where the others
+/// failed.
+#[cfg(target_os = "linux")]
+pub const DEFAULT_FLAGS: &str = "--tlsrec 1+s -A torst,ssl_err --tlsrec 1:30:1+s -A torst,ssl_err --tlsrec 1+s -d 1+s -A torst,ssl_err --fake -1 --md5sig";
 
 /// Arguments the app always passes before the user's flags. `-U`: no UDP, so no firewall prompt.
 pub const FIXED_ARGS: &[&str] = &["-i", "127.0.0.1", "-U"];
@@ -107,7 +116,27 @@ impl Settings {
 const SETTINGS_FILE: &str = "settings.json";
 const OWNED_FILE: &str = "owned.json";
 
-/// %APPDATA%\Splitwire (created). On macOS: a dir under the system temp dir.
+/// $XDG_<var>, else ~/<fallback> (Linux). An unset or relative value is ignored, as the XDG
+/// spec says.
+#[cfg(target_os = "linux")]
+pub fn xdg_dir(var: &str, fallback: &str) -> PathBuf {
+    std::env::var_os(var)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| PathBuf::from(h).join(fallback)))
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+/// SPLITWIRE_TEST_HOME (Linux): settings and the log go under it instead of the user's own.
+/// The self-test sets it. (Not XDG_CONFIG_HOME: the desktop's settings tools it runs read that
+/// too, and must keep seeing the session's own.)
+#[cfg(target_os = "linux")]
+pub fn test_dir() -> Option<PathBuf> {
+    std::env::var_os("SPLITWIRE_TEST_HOME").map(PathBuf::from).filter(|p| p.is_absolute())
+}
+
+/// %APPDATA%\Splitwire (Linux: ~/.config/Splitwire), created. On macOS: a dir under the system
+/// temp dir.
 pub fn data_dir() -> PathBuf {
     #[cfg(windows)]
     let base = std::env::var_os("APPDATA")
@@ -119,7 +148,9 @@ pub fn data_dir() -> PathBuf {
                 .map(|h| PathBuf::from(h).join("AppData").join("Roaming"))
         })
         .unwrap_or_else(std::env::temp_dir);
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    let base = test_dir().unwrap_or_else(|| xdg_dir("XDG_CONFIG_HOME", ".config"));
+    #[cfg(not(any(windows, target_os = "linux")))]
     let base = std::env::temp_dir();
     let dir = base.join("Splitwire");
     if let Err(e) = std::fs::create_dir_all(&dir) {

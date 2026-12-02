@@ -317,7 +317,11 @@ const WARP_IDLE_POLL_TICKS: u64 = 20; // 10 s otherwise, so the tray stays right
 /// How often the timer looks whether an update check is due (`update::EVERY_S`, `RETRY_S`).
 const UPDATE_POLL_TICKS: u64 = 1200; // 10 min
 const TICK: Duration = Duration::from_millis(500);
+#[cfg(not(target_os = "linux"))]
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+/// A logout gives an app 5 s after SIGTERM (systemd's TimeoutStopSec for desktop apps).
+#[cfg(target_os = "linux")]
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
 /// Automatic searches after the one-time hotspot setup (see `Model::resume_left`).
 const RESUME_TRIES: u8 = 2;
 /// How long WARP must read not Connected before one starts (and Disconnected by the user
@@ -392,7 +396,87 @@ fn now_ms() -> u64 {
 }
 
 fn conn_name(c: &Option<String>) -> String {
-    c.clone().unwrap_or_else(|| "LAN".to_string())
+    proxy::label(c.as_deref())
+}
+
+/// Saves the snapshot (owned.json), and on Linux keeps the `--recover` login entry while there
+/// is one.
+fn save_owned(owned: &[ConnSettings]) -> std::io::Result<()> {
+    settings::save_owned(owned)?;
+    autostart::set_recovery(!owned.is_empty());
+    Ok(())
+}
+
+/// Puts back every snapshot whose setting still holds our PAC; returns the ones that failed,
+/// to retry later.
+fn restore_snapshots(owned: Vec<ConnSettings>) -> Vec<ConnSettings> {
+    let mut keep: Vec<ConnSettings> = Vec::new();
+    for prev in owned {
+        let name = conn_name(&prev.connection);
+        // Only undo our own change. If something else (the user, IT policy, a VPN client)
+        // has set the proxy since, putting the old snapshot back would clobber it.
+        if let Ok(now) = proxy::current(&prev) {
+            if !proxy::is_ours(now.autoconfig_url.as_deref()) {
+                crate::log!("proxy settings on {name} were changed by something else since Splitwire set them; leaving them as they are");
+                continue;
+            }
+            // Linux: our address is there but not in use. The desktop's settings app switched
+            // the mode (to manual, say), or a restore stopped halfway: keep that mode, put back
+            // only the address.
+            if cfg!(target_os = "linux") && now.flags & PROXY_TYPE_AUTO_PROXY_URL == 0 {
+                match proxy::restore_url_only(&prev) {
+                    Ok(()) => crate::log!("setup script address put back on {name}; its mode was changed since, and stays"),
+                    Err(e) => {
+                        crate::log!("could not put back the setup script address on {name}: {e}; will retry");
+                        keep.push(prev);
+                    }
+                }
+                continue;
+            }
+        }
+        match proxy::restore(&prev) {
+            Ok(()) => crate::log!("proxy settings restored on {name}"),
+            Err(e) => {
+                crate::log!("could not restore proxy settings on {name}: {e}; will retry");
+                keep.push(prev);
+            }
+        }
+    }
+    keep
+}
+
+/// Linux `Splitwire --recover`, from the login entry `autostart::set_recovery` keeps while
+/// Splitwire has changed the proxy settings and Open at Login is off: a logout can end
+/// Splitwire before it puts them back. Puts them back, then returns. Leaves it to Splitwire
+/// itself if it is running or starts at login.
+#[cfg(target_os = "linux")]
+pub fn recover_at_login() {
+    if autostart::is_enabled() {
+        return; // that start tidies up, and removes the entry
+    }
+    if std::env::current_exe().is_ok_and(|exe| crate::engine::others_running(&exe)) {
+        return;
+    }
+    let owned = settings::load_owned();
+    if !owned.is_empty() {
+        crate::log!("---- Splitwire --recover: putting back the proxy settings an earlier session left changed");
+    }
+    let mut keep = restore_snapshots(owned);
+    // Early in a login the desktop's settings service may not answer yet: two more tries.
+    for _ in 0..2 {
+        if keep.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(3));
+        keep = restore_snapshots(keep);
+    }
+    // Splitwire opened meanwhile: the snapshot file is its now.
+    if std::env::current_exe().is_ok_and(|exe| crate::engine::others_running(&exe)) {
+        return;
+    }
+    if let Err(e) = save_owned(&keep) {
+        crate::log!("error: could not save the proxy snapshot: {e}");
+    }
 }
 
 /// The domains the PAC routes: the routed list in "only these sites" mode, else all (empty).
@@ -838,12 +922,17 @@ impl Shared {
             if let Err(e) = &result {
                 crate::log!("could not change Open at Login: {e}");
             }
+            // Linux: the --recover login entry is needed exactly while proxy settings are saved
+            // and Open at Login is off, so it follows this switch too.
+            let _ = catch_unwind(|| autostart::set_recovery(!settings::load_owned().is_empty()));
             sh.update(|m| {
                 m.state.login_enabled = enabled;
                 if result.is_err() {
                     // The reason is in the log.
                     m.state.login_message = Some(if on {
                         "Couldn't turn this on. Try again."
+                    } else if cfg!(target_os = "linux") {
+                        "Couldn't turn this off. Try again, or remove Splitwire from your desktop's startup apps."
                     } else {
                         "Couldn't turn this off. Try again, or turn Splitwire off in Task Manager > Startup apps."
                     }.to_string());
@@ -1124,7 +1213,24 @@ impl Shared {
         }
     }
 
+    /// Linux: Cloudflare's package, installed from its own repository by `linux/get-warp.sh` as
+    /// root (pkexec asks for the password). Nothing to download first: the package manager does.
+    #[cfg(target_os = "linux")]
+    fn get_warp_job(self: &Arc<Self>) -> Result<bool, GetWarpError> {
+        if warp::installed() {
+            return Ok(true);
+        }
+        self.update(|m| m.state.warp.get = GetWarp::Installing);
+        crate::log!("installing Cloudflare WARP from Cloudflare's package repository (pkexec)");
+        match warp::install_linux() {
+            Ok(done) => Ok(done),
+            Err(Ok(detail)) => Err(GetWarpError::Download { sign_in: false, detail }),
+            Err(Err(e)) => Err(GetWarpError::Install(e)),
+        }
+    }
+
     /// Ok(true): the installer finished; Ok(false): the user cancelled it.
+    #[cfg(not(target_os = "linux"))]
     fn get_warp_job(self: &Arc<Self>) -> Result<bool, GetWarpError> {
         let path = warp::installer_path();
         // An installer from an earlier try today (cancelled, say) is used again.
@@ -1840,6 +1946,7 @@ impl Worker {
     fn recover(&mut self) {
         Engine::kill_orphans(&self.sh.ciadpi);
         if self.owned.is_empty() {
+            autostart::set_recovery(false); // left from a session whose proxy settings went back
             return;
         }
         crate::log!("restoring proxy settings left by an earlier run");
@@ -1887,7 +1994,7 @@ impl Worker {
         let before = self.owned.len();
         let mut lan_error: Option<String> = None;
         for c in &connections {
-            if self.owned.iter().any(|o| o.connection == *c) {
+            if self.owned.iter().any(|o| proxy::same_setting(o, c)) {
                 continue; // already snapshotted (a restore that failed): keep the original
             }
             match proxy::get(c.as_deref()) {
@@ -1915,7 +2022,7 @@ impl Worker {
             self.fail(&e);
             return;
         }
-        if let Err(e) = settings::save_owned(&self.owned) {
+        if let Err(e) = save_owned(&self.owned) {
             self.owned.truncate(before);
             self.fail(&format!("could not save the current proxy settings, so nothing was changed: {e}"));
             return;
@@ -2013,27 +2120,8 @@ impl Worker {
         if self.owned.is_empty() {
             return;
         }
-        let mut keep: Vec<ConnSettings> = Vec::new();
-        for prev in self.owned.clone() {
-            let name = conn_name(&prev.connection);
-            // Only undo our own change. If something else (the user, IT policy, a VPN client)
-            // has set the proxy since, putting the old snapshot back would clobber it.
-            if let Ok(now) = proxy::get(prev.connection.as_deref()) {
-                if !proxy::is_ours(now.autoconfig_url.as_deref()) {
-                    crate::log!("proxy settings on {name} were changed by something else since Splitwire set them; leaving them as they are");
-                    continue;
-                }
-            }
-            match proxy::restore(&prev) {
-                Ok(()) => crate::log!("proxy settings restored on {name}"),
-                Err(e) => {
-                    crate::log!("could not restore proxy settings on {name}: {e}; will retry");
-                    keep.push(prev);
-                }
-            }
-        }
-        self.owned = keep;
-        if let Err(e) = settings::save_owned(&self.owned) {
+        self.owned = restore_snapshots(std::mem::take(&mut self.owned));
+        if let Err(e) = save_owned(&self.owned) {
             crate::log!("error: could not save the proxy snapshot: {e}");
         }
     }
@@ -2158,6 +2246,7 @@ impl Controller {
     /// `ciadpi` is the path of ciadpi.exe (next to the app exe).
     pub fn start(ciadpi: PathBuf, on_change: Box<dyn Fn(&State) + Send + Sync>) -> Controller {
         crate::log::init();
+        proxy::set_quitting(false); // a Controller started after another quit (the self-test)
         let settings = Settings::load();
         let pac = match PacServer::start(PAC_PORT) {
             Ok(p) => p,
@@ -2362,6 +2451,7 @@ impl Controller {
         if *done {
             return;
         }
+        proxy::set_quitting(true);
         // Before `terminating`, which makes a running WARP job give up and clear its `job`.
         let warp_job = lock(&self.sh.model).state.warp.job;
         self.sh.terminating.store(true, Ordering::SeqCst);
@@ -2398,10 +2488,10 @@ impl Drop for Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "linux")))]
     use std::time::Instant;
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "linux")))]
     fn wait_for(c: &Controller, what: impl Fn(&State) -> bool, secs: u64) -> State {
         let deadline = Instant::now() + Duration::from_secs(secs);
         loop {
@@ -2419,6 +2509,8 @@ mod tests {
         assert!(routing(&s).is_empty());
         s.only_routed = true;
         assert_eq!(routing(&s), vec!["a.com".to_string()]);
+        assert_eq!(conn_name(&None), proxy::label(None));
+        #[cfg(not(target_os = "linux"))]
         assert_eq!(conn_name(&None), "LAN");
         assert_eq!(conn_name(&Some("Work VPN".into())), "Work VPN");
     }
@@ -2807,7 +2899,9 @@ mod tests {
     /// since kill_orphans would kill a running Splitwire's.
     #[test]
     #[ignore = "writes the shared demo settings file (temp dir/Splitwire) and takes ~15 s; run with --ignored"]
-    #[cfg(unix)]
+    // Not on Linux: there the proxy layer is real and this would change the desktop's
+    // settings (the Linux selftest covers the controller end to end instead).
+    #[cfg(all(unix, not(target_os = "linux")))]
     fn end_to_end_with_fake_ciadpi() {
         use std::os::unix::fs::PermissionsExt;
 

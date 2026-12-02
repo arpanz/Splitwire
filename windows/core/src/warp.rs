@@ -1,4 +1,5 @@
-//! Cloudflare WARP through warp-cli.exe (C:\Program Files\Cloudflare\Cloudflare WARP\).
+//! Cloudflare WARP through warp-cli.exe (C:\Program Files\Cloudflare\Cloudflare WARP\), or
+//! /usr/bin/warp-cli from Cloudflare's cloudflare-warp package on Linux.
 //! Port of `../../Sources/Warp.swift`, including the WireGuard endpoint search.
 //!
 //! On the network this was built on, WARP's default endpoints are blocked by IP, so WARP sits
@@ -27,6 +28,10 @@ pub fn cli() -> Option<std::path::PathBuf> {
             paths.push(PathBuf::from(pf).join("Cloudflare").join("Cloudflare WARP").join("warp-cli.exe"));
         }
         paths.push(PathBuf::from(r"C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe"));
+    } else if cfg!(target_os = "linux") {
+        paths.push(PathBuf::from("/usr/bin/warp-cli"));
+        paths.push(PathBuf::from("/bin/warp-cli"));
+        paths.push(PathBuf::from("/usr/local/bin/warp-cli"));
     } else {
         paths.push(PathBuf::from("/usr/local/bin/warp-cli"));
         paths.push(PathBuf::from("/opt/homebrew/bin/warp-cli"));
@@ -65,9 +70,23 @@ fn parse_status(out: &str) -> Option<String> {
 pub fn status() -> Option<String> {
     let (code, out) = cmd(&["-j", "status"]);
     if code != 0 {
-        return None;
+        return terms_pending(&out).then(|| TERMS_STATUS.to_string());
     }
-    parse_status(&out)
+    parse_status(&out).or_else(|| terms_pending(&out).then(|| TERMS_STATUS.to_string()))
+}
+
+/// What `status` says when warp-cli only asks for Cloudflare's terms (Linux, before
+/// `warp-cli registration new`): read as "not set up" (`status_needs_setup`), like
+/// "RegistrationMissing".
+pub const TERMS_STATUS: &str = "RegistrationMissing (terms not accepted)";
+
+/// warp-cli printed its terms notice instead of an answer: on Linux every command does that
+/// until the user accepts the terms once, and with no terminal to answer on it fails.
+fn terms_pending(out: &str) -> bool {
+    let o = out.to_ascii_lowercase();
+    // warp-cli without a terminal: "Please accept the WARP Terms of Service by running this
+    // command in a TTY or by passing the --accept-tos flag." (exit 1, on stderr).
+    o.contains("terms of service") || o.contains("--accept-tos")
 }
 
 fn parse_endpoint(out: &str) -> Option<String> {
@@ -217,7 +236,9 @@ pub fn disconnect_and_wait(seconds: u32) -> bool {
 /// WARP's service log (readable without admin rights on macOS; on Windows, if it isn't, the
 /// check below just doesn't happen).
 fn service_log() -> PathBuf {
-    if cfg!(windows) {
+    if cfg!(target_os = "linux") {
+        PathBuf::from("/var/log/cloudflare-warp/cfwarp_service_log.txt")
+    } else if cfg!(windows) {
         let base = std::env::var_os("ProgramData").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
         base.join("Cloudflare").join("cfwarp_service_log.txt")
     } else {
@@ -769,7 +790,7 @@ pub fn download_installer(dest: &Path, progress: &mut dyn FnMut(u64), stop: &dyn
 fn curl_download(dest: &Path, revoke_best_effort: bool, progress: &mut dyn FnMut(u64), stop: &dyn Fn() -> bool) -> Result<(), (i32, String)> {
     use std::io::Read;
     use std::process::Stdio;
-    let curl = if cfg!(windows) { system32("curl.exe") } else { PathBuf::from("/usr/bin/curl") };
+    let curl = if cfg!(windows) { system32("curl.exe") } else { PathBuf::from(crate::probe::curl()) };
     let _ = std::fs::remove_file(dest);
     let mut cmd = std::process::Command::new(&curl);
     cmd.args(["-fsSL", "--connect-timeout", "20", "--speed-limit", "1024", "--speed-time", "60"]);
@@ -893,6 +914,237 @@ pub fn run_installer(path: &Path) -> Result<bool, InstallError> {
     install_result(status.code())
 }
 
+
+// -- Linux: installing WARP, its setup, its app ---------------------------------------------
+
+/// The script that installs Cloudflare's package (`linux/get-warp.sh`; install.sh runs the same
+/// one). Its exit codes are `GET_*`.
+#[cfg(target_os = "linux")]
+pub const GET_WARP_SCRIPT: &str = include_str!("../../../linux/get-warp.sh");
+
+/// get-warp.sh: no apt and no dnf/yum.
+pub const GET_UNSUPPORTED: i32 = 10;
+/// get-warp.sh: Cloudflare has no packages for this release.
+pub const GET_NO_PACKAGES: i32 = 11;
+/// get-warp.sh: Cloudflare's servers couldn't be reached.
+pub const GET_BLOCKED: i32 = 12;
+/// get-warp.sh: another installation holds the package manager.
+pub const GET_BUSY: i32 = 13;
+/// pkexec: the password dialog was closed.
+pub const PKEXEC_DISMISSED: i32 = 126;
+/// pkexec: not allowed, or no password dialog (polkit agent) to ask with.
+pub const PKEXEC_NOT_ALLOWED: i32 = 127;
+
+/// How the Linux install ended, from pkexec's (or the script's) exit code: Ok(true) installed,
+/// Ok(false) the password dialog was closed, Err(Ok(..)) the network blocked it, Err(Err(..))
+/// anything else.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn linux_install_result(code: Option<i32>) -> Result<bool, Result<(), InstallError>> {
+    match code {
+        Some(0) => Ok(true),
+        Some(PKEXEC_DISMISSED) => Ok(false),
+        Some(GET_BLOCKED) => Err(Ok(())),
+        Some(GET_BUSY) => Err(Err(InstallError::Busy)),
+        Some(c @ PKEXEC_NOT_ALLOWED) => Err(Err(InstallError::Denied(c))),
+        other => Err(Err(InstallError::Other(other))),
+    }
+}
+
+/// Runs get-warp.sh as root through pkexec, which shows the desktop's password dialog, and
+/// waits for it. Ok(true): installed; Ok(false): the dialog was closed; Err(Ok(why)): the
+/// network blocked Cloudflare; Err(Err(e)): any other failure.
+#[cfg(target_os = "linux")]
+pub fn install_linux() -> Result<bool, Result<String, InstallError>> {
+    use std::process::Stdio;
+    let Some(pkexec) = ["/usr/bin/pkexec", "/bin/pkexec"].into_iter().map(PathBuf::from).find(|p| p.is_file()) else {
+        crate::log!("pkexec is missing: can't ask for the password to install WARP");
+        return Err(Err(InstallError::Denied(PKEXEC_NOT_ALLOWED)));
+    };
+    let out = std::process::Command::new(pkexec)
+        .args(["/bin/sh", "-c", GET_WARP_SCRIPT, "get-warp.sh"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| {
+            crate::log!("could not start pkexec: {e}");
+            Err(InstallError::Other(None))
+        })?;
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    for line in text.lines().filter(|l| !l.trim().is_empty()).take(40) {
+        crate::log!("get-warp: {line}");
+    }
+    let code = out.status.code();
+    crate::log!("get-warp.sh ended with {:?}", code);
+    match linux_install_result(code) {
+        Ok(done) => Ok(done),
+        Err(Ok(())) => Err(Ok(text.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("Cloudflare's servers couldn't be reached").to_string())),
+        Err(Err(e)) => Err(Err(e)),
+    }
+}
+
+/// The command that sets WARP up on Linux; the user accepts Cloudflare's terms in it.
+pub const LINUX_SETUP_COMMAND: &str = "warp-cli registration new";
+
+/// How a terminal emulator takes the command to run.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[derive(Clone, Copy)]
+enum TermArgs {
+    /// These arguments, then the program and its arguments (`sh -c <script>`).
+    Rest(&'static [&'static str]),
+    /// This option, then the whole command as one string the terminal splits like a shell.
+    /// (GNOME Console before 43, as on Ubuntu 22.04, takes only that; tilix joins the rest
+    /// into one string itself, with its own quoting.)
+    OneString(&'static str),
+}
+
+/// Terminal emulators: (program, how it takes a command, the desktops it belongs to).
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+const TERMINALS: &[(&str, TermArgs, &[&str])] = &[
+    ("xdg-terminal-exec", TermArgs::Rest(&[]), &[]),
+    ("ptyxis", TermArgs::Rest(&["--"]), &["GNOME"]),
+    ("kgx", TermArgs::OneString("-e"), &["GNOME"]),
+    ("gnome-terminal", TermArgs::Rest(&["--"]), &["GNOME", "Unity", "Pantheon", "Budgie"]),
+    ("konsole", TermArgs::Rest(&["-e"]), &["KDE"]),
+    ("xfce4-terminal", TermArgs::Rest(&["-x"]), &["XFCE"]),
+    ("mate-terminal", TermArgs::Rest(&["-x"]), &["MATE"]),
+    ("lxterminal", TermArgs::Rest(&["-e"]), &["LXDE"]),
+    ("qterminal", TermArgs::Rest(&["-e"]), &["LXQt"]),
+    ("x-terminal-emulator", TermArgs::Rest(&["-e"]), &[]),
+    ("tilix", TermArgs::OneString("-e"), &[]),
+    ("alacritty", TermArgs::Rest(&["-e"]), &[]),
+    ("kitty", TermArgs::Rest(&[]), &[]),
+    ("foot", TermArgs::Rest(&[]), &[]),
+    ("wezterm", TermArgs::Rest(&["start", "--"]), &[]),
+    ("xterm", TermArgs::Rest(&["-e"]), &[]),
+];
+
+/// `s` quoted for a POSIX shell: in single quotes, each ' written as '\''.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// The arguments for a terminal to run `sh -c <script>`.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn terminal_args(how: TermArgs, script: &str) -> Vec<String> {
+    match how {
+        TermArgs::Rest(pre) => pre.iter().map(|a| a.to_string()).chain(["sh".into(), "-c".into(), script.into()]).collect(),
+        TermArgs::OneString(opt) => vec![opt.into(), format!("sh -c {}", shell_quote(script))],
+    }
+}
+
+/// TERMINALS in the order to try: xdg-terminal-exec and x-terminal-emulator (the user's or
+/// the system's choice, where set up), the ones of this desktop (XDG_CURRENT_DESKTOP), then
+/// the rest as listed.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn terminal_order(current_desktop: &str) -> Vec<(&'static str, TermArgs)> {
+    // The user's or the system's choice first: xdg-terminal-exec, and Debian's alternative.
+    const CHOSEN: [&str; 2] = ["xdg-terminal-exec", "x-terminal-emulator"];
+    let ours = |desks: &[&str]| current_desktop.split(':').any(|d| desks.iter().any(|x| x.eq_ignore_ascii_case(d)));
+    let first = CHOSEN.iter().filter_map(|c| TERMINALS.iter().find(|(n, _, _)| n == c));
+    let desktop = TERMINALS.iter().filter(|(n, _, d)| !CHOSEN.contains(n) && ours(d));
+    let rest = TERMINALS.iter().filter(|(n, _, d)| !CHOSEN.contains(n) && !ours(d));
+    first.chain(desktop).chain(rest).map(|(n, how, _)| (*n, *how)).collect()
+}
+
+/// The script run in the terminal: the command, then a pause so its last words stay readable.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn terminal_script(command: &str) -> String {
+    format!("echo 'Splitwire: setting up Cloudflare WARP. Read its terms and answer y to accept them.'; echo; {command}; echo; printf 'Press Enter to close this window. '; read _")
+}
+
+/// A program on PATH (or in the usual bin folders) that can be run.
+#[cfg(target_os = "linux")]
+fn find_program(name: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    dirs.extend(["/usr/local/bin", "/usr/bin", "/bin", "/snap/bin"].map(PathBuf::from));
+    dirs.into_iter()
+        .map(|d| d.join(name))
+        .find(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+}
+
+/// Opens a terminal running `warp-cli registration new`, where the user reads and accepts
+/// Cloudflare's terms. False if no terminal could be started.
+#[cfg(target_os = "linux")]
+pub fn open_setup_terminal() -> bool {
+    let script = terminal_script(LINUX_SETUP_COMMAND);
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    // $TERMINAL, the user's own choice, takes `-e program args` (xterm's convention).
+    let user = std::env::var("TERMINAL").ok().filter(|t| !t.is_empty() && !t.contains(char::is_whitespace));
+    let candidates = user.iter().map(|t| (t.as_str(), TermArgs::Rest(&["-e"]))).chain(terminal_order(&desktop));
+    for (name, how) in candidates {
+        let Some(path) = (if name.contains('/') { Some(PathBuf::from(name)) } else { find_program(name) }) else { continue };
+        let mut c = std::process::Command::new(&path);
+        // Splitwire's own WebKit setting isn't the terminal's business.
+        // Its own process group: a Ctrl+C in the terminal Splitwire was started from isn't its.
+        std::os::unix::process::CommandExt::process_group(&mut c, 0);
+        c.args(terminal_args(how, &script)).env_remove("WEBKIT_DISABLE_DMABUF_RENDERER");
+        let mut child = match c.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                crate::log!("could not open {}: {e}", path.display());
+                continue;
+            }
+        };
+        // A terminal that didn't take these arguments exits at once with an error: try the
+        // next. Still running, or handed to its server (exit 0): it opened.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+        let failed = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break (!status.success()).then(|| status.to_string()),
+                Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(100)),
+                Ok(None) => break None,
+                Err(e) => break Some(e.to_string()),
+            }
+        };
+        crate::reap(child);
+        match failed {
+            None => {
+                crate::log!("opened {} for `{LINUX_SETUP_COMMAND}`", path.display());
+                return true;
+            }
+            Some(why) => crate::log!("{} did not open ({why}); trying another terminal", path.display()),
+        }
+    }
+    crate::log!("no terminal app found to run `{LINUX_SETUP_COMMAND}`");
+    false
+}
+
+/// From the text of a .desktop file: true if it is Cloudflare WARP's own app (not a terminal
+/// command, not hidden).
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn is_warp_desktop_entry(text: &str) -> bool {
+    let get = |key: &str| text.lines().find_map(|l| l.trim().strip_prefix(key)).map(str::trim).unwrap_or("");
+    let name = get("Name=").to_ascii_lowercase();
+    let exec = get("Exec=");
+    (name.contains("warp") || name.contains("cloudflare"))
+        && !exec.is_empty()
+        && !exec.contains("warp-cli")
+        && !get("NoDisplay=").eq_ignore_ascii_case("true")
+        && !get("Hidden=").eq_ignore_ascii_case("true")
+}
+
+/// The Cloudflare WARP app's desktop entry: (id for `gtk-launch`, file), if its package
+/// installed one.
+#[cfg(target_os = "linux")]
+fn linux_app_entry() -> Option<(String, PathBuf)> {
+    let dirs = ["/usr/share/applications", "/usr/local/share/applications"];
+    for d in dirs {
+        let Ok(entries) = std::fs::read_dir(d) else { continue };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let lower = name.to_ascii_lowercase();
+            if !(lower.ends_with(".desktop") && (lower.contains("cloudflare") || lower.contains("warp"))) {
+                continue;
+            }
+            if std::fs::read_to_string(e.path()).is_ok_and(|t| is_warp_desktop_entry(&t)) {
+                return Some((name.trim_end_matches(".desktop").to_string(), e.path()));
+            }
+        }
+    }
+    None
+}
+
 /// The Cloudflare WARP app: "Cloudflare WARP.exe" next to warp-cli.exe, else in
 /// %ProgramW6432%\Cloudflare\Cloudflare WARP (the folder install.ps1 uses). Unverified name on
 /// a real install; None if it isn't there.
@@ -911,6 +1163,30 @@ pub fn app_exe() -> Option<PathBuf> {
 }
 
 /// Opens the Cloudflare WARP app ("Open WARP"). False if it isn't found or doesn't start.
+/// On Linux, the app from the cloudflare-warp package (2026.4 and newer have one), through
+/// its desktop entry.
+#[cfg(target_os = "linux")]
+pub fn open_app() -> bool {
+    let Some((id, file)) = linux_app_entry() else {
+        crate::log!("no Cloudflare WARP app (desktop entry) found");
+        return false;
+    };
+    let launchers: [(&str, Vec<String>); 2] =
+        [("gtk-launch", vec![id.clone()]), ("gio", vec!["launch".into(), file.to_string_lossy().into_owned()])];
+    for (prog, args) in launchers {
+        if let Some(p) = ["/usr/bin", "/bin"].iter().map(|d| Path::new(d).join(prog)).find(|p| p.is_file()) {
+            if let Ok(child) = std::process::Command::new(p).args(&args).spawn() {
+                crate::reap(child);
+                return true;
+            }
+        }
+    }
+    crate::log!("could not open the Cloudflare WARP app ({id})");
+    false
+}
+
+/// Opens the Cloudflare WARP app ("Open WARP"). False if it isn't found or doesn't start.
+#[cfg(not(target_os = "linux"))]
 pub fn open_app() -> bool {
     let Some(exe) = app_exe() else {
         crate::log!("the Cloudflare WARP app was not found next to warp-cli.exe or in Program Files");
@@ -940,6 +1216,47 @@ mod tests {
         d.sort();
         d.dedup();
         assert_eq!(d.len(), c.len());
+    }
+
+    #[test]
+    fn linux_pieces() {
+        assert!(terms_pending("NOTICE:\n\nCloudflare only collects... Accept Terms of Service and Privacy Policy? [y/N]\nError: no tty"));
+        assert!(!terms_pending("Status update: Disconnected"));
+        // What warp-cli prints, with no terminal, until the terms are accepted (every command).
+        assert!(terms_pending("Please accept the WARP Terms of Service by running this command in a TTY or by passing the --accept-tos flag.\n"));
+        assert!(status_needs_setup(TERMS_STATUS));
+        assert_eq!(linux_install_result(Some(0)), Ok(true));
+        assert_eq!(linux_install_result(Some(126)), Ok(false));
+        assert_eq!(linux_install_result(Some(12)), Err(Ok(())));
+        assert_eq!(linux_install_result(Some(13)), Err(Err(InstallError::Busy)));
+        assert_eq!(linux_install_result(Some(127)), Err(Err(InstallError::Denied(127))));
+        assert_eq!(linux_install_result(Some(10)), Err(Err(InstallError::Other(Some(10)))));
+        assert_eq!(linux_install_result(None), Err(Err(InstallError::Other(None))));
+        let s = terminal_script(LINUX_SETUP_COMMAND);
+        assert!(s.contains("; warp-cli registration new;") && s.ends_with("read _"));
+        assert!(!s.contains("accept-tos") && !s.contains("--accept"), "never accepts the terms for the user");
+        assert!(TERMINALS.iter().any(|(t, _, _)| *t == "xterm"));
+        // Each terminal's command line, as exec sees it.
+        let args = |name: &str| {
+            let how = TERMINALS.iter().find(|(n, _, _)| *n == name).map(|(_, h, _)| *h).unwrap();
+            terminal_args(how, "echo 'hi'; read _")
+        };
+        assert_eq!(args("ptyxis"), ["--", "sh", "-c", "echo 'hi'; read _"]);
+        assert_eq!(args("gnome-terminal"), ["--", "sh", "-c", "echo 'hi'; read _"]);
+        assert_eq!(args("konsole"), ["-e", "sh", "-c", "echo 'hi'; read _"]);
+        assert_eq!(args("wezterm"), ["start", "--", "sh", "-c", "echo 'hi'; read _"]);
+        assert_eq!(args("kitty"), ["sh", "-c", "echo 'hi'; read _"]);
+        assert_eq!(args("kgx"), ["-e", r#"sh -c 'echo '\''hi'\''; read _'"#]);
+        assert_eq!(args("tilix"), args("kgx"));
+        // xdg-terminal-exec first, then this desktop's own, then the rest; xterm last.
+        let names = |d: &str| terminal_order(d).into_iter().map(|(n, _)| n).collect::<Vec<_>>();
+        assert_eq!(&names("ubuntu:GNOME")[..5], ["xdg-terminal-exec", "x-terminal-emulator", "ptyxis", "kgx", "gnome-terminal"]);
+        assert_eq!(&names("KDE")[..3], ["xdg-terminal-exec", "x-terminal-emulator", "konsole"]);
+        assert_eq!(names("X-Cinnamon").last(), Some(&"xterm"));
+        assert_eq!(names("").len(), TERMINALS.len());
+        assert!(is_warp_desktop_entry("[Desktop Entry]\nName=Cloudflare WARP\nExec=/usr/bin/warp-taskbar\n"));
+        assert!(!is_warp_desktop_entry("[Desktop Entry]\nName=Cloudflare WARP\nExec=/usr/bin/warp-taskbar\nNoDisplay=true\n"));
+        assert!(!is_warp_desktop_entry("[Desktop Entry]\nName=Files\nExec=nautilus\n"));
     }
 
     #[test]
@@ -1088,6 +1405,7 @@ mod tests {
     fn tells_setup_refusals_and_statuses() {
         assert!(refusal_needs_setup("Error: Missing registration. Accept the terms first."));
         assert!(refusal_needs_setup("You must accept the Terms of Service."));
+        assert!(refusal_needs_setup("Please accept the WARP Terms of Service by running this command in a TTY or by passing the --accept-tos flag."));
         assert!(!refusal_needs_setup("Error: daemon not running."));
         assert!(status_needs_setup("RegistrationMissing"));
         assert!(status_needs_setup("Registration Missing"));

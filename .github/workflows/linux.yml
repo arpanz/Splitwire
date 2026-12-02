@@ -1,0 +1,215 @@
+name: Linux
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "windows/**"
+      - "linux/**"
+      - "vendor/**"
+      - ".github/workflows/linux.yml"
+      - "install.sh"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  linux:
+    name: Build, self-test, package
+    # The oldest supported Ubuntu with WebKitGTK 4.1: the build then runs on glibc 2.35 and newer.
+    # GitHub retires this image on 2027-04-17 (brownouts from March 2027). Before then, move to
+    # runs-on: ubuntu-latest with container: ubuntu:22.04, which keeps the glibc floor (the
+    # container needs sudo, git and ca-certificates installed first, and has no systemd, so the
+    # WARP step can't start warp-svc there).
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    defaults:
+      run:
+        working-directory: windows
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build and test dependencies
+        working-directory: .
+        run: |
+          sudo apt-get update
+          # Build: WebKitGTK 4.1 and the tray library (Tauri). Test: a real D-Bus session with
+          # dconf behind GSettings (GNOME's proxy settings), a virtual display.
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+            dbus dbus-x11 dconf-service dconf-gsettings-backend gsettings-desktop-schemas \
+            xvfb xauth imagemagick curl fonts-dejavu-core
+
+      - name: Build ciadpi (native, with decoys)
+        run: |
+          make -C ../vendor/byedpi -j"$(nproc)"
+          mkdir -p dist
+          cp ../vendor/byedpi/ciadpi dist/ciadpi
+          cp ../vendor/byedpi/LICENSE dist/LICENSE-ByeDPI.txt
+          help=$(./dist/ciadpi --help 2>&1 || true)   # --help exits 1
+          printf '%s\n' "$help" | head -5
+          case $help in *--md5sig*) ;; *) echo "this ciadpi has no --md5sig, which the default flags use"; exit 1 ;; esac
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: windows
+
+      - name: Unit tests
+        run: cargo test --workspace
+
+      - name: Build (release)
+        run: cargo build --release
+
+      # Installs Cloudflare's cloudflare-warp package with linux/get-warp.sh (the script the app
+      # and install.sh run), then shows what warp-cli says before its terms are accepted. Nothing
+      # registers WARP or accepts its terms.
+      - name: Get Cloudflare WARP (get-warp.sh)
+        timeout-minutes: 10
+        run: |
+          rc=0; sudo sh ../linux/get-warp.sh || rc=$?
+          echo "exit $rc"
+          # Only "couldn't reach Cloudflare's package server" (12) is let through: a hiccup there
+          # shouldn't stop the build. Anything else is a bug in get-warp.sh.
+          if [ "$rc" = 12 ]; then echo "::warning::Cloudflare's package server unreachable; WARP checks skipped"; exit 0; fi
+          [ "$rc" = 0 ] || exit "$rc"
+          command -v warp-cli
+          dpkg -L cloudflare-warp | grep -E '/bin/|\.desktop$' || true
+          echo "--- warp-cli -j status (terms not accepted)"
+          warp-cli -j status </dev/null || echo "(exit $?)"
+          echo "--- warp-cli registration show"
+          warp-cli registration show </dev/null || echo "(exit $?)"
+          sudo sh ../linux/get-warp.sh   # again: already installed, exits 0
+
+      # Changes this runner's GNOME proxy setting (in a fresh dconf database) and puts it back.
+      - name: Self-test (proxy settings, ciadpi, PAC, fail-open, controller, crash)
+        timeout-minutes: 10
+        run: |
+          dbus-run-session -- bash -c '
+            echo "proxy mode before: $(gsettings get org.gnome.system.proxy mode)"
+            ./target/release/splitwire-selftest dist/ciadpi
+          '
+
+      - name: Run the app (real mode, then --quit)
+        timeout-minutes: 3
+        run: |
+          cp dist/ciadpi target/release/
+          log=~/.local/state/Splitwire/Splitwire.log
+          dbus-run-session -- xvfb-run -a bash -c '
+            set -e
+            log=~/.local/state/Splitwire/Splitwire.log
+            ./target/release/Splitwire --autostart & pid=$!
+            # Up when it has logged its start (a cold WebKit start under xvfb can take a while).
+            for i in $(seq 1 60); do grep -q -- "---- Splitwire started" "$log" 2>/dev/null && break; kill -0 $pid || break; sleep 0.5; done
+            sleep 2
+            kill -0 $pid || { echo "Splitwire exited"; cat "$log" 2>/dev/null; exit 1; }
+            ./target/release/Splitwire --quit
+            for i in $(seq 1 20); do kill -0 $pid 2>/dev/null || break; sleep 0.5; done
+            if kill -0 $pid 2>/dev/null; then echo "--quit left Splitwire running"; kill -9 $pid; exit 1; fi
+          '
+          cat "$log"
+          grep -q -- '---- Splitwire started at login' "$log"
+          grep -q -- '---- Splitwire quit' "$log"
+
+      - name: Screenshot (demo mode)
+        continue-on-error: true
+        timeout-minutes: 3
+        run: |
+          xvfb-run -a -s '-screen 0 1280x900x24' bash -c '
+            ./target/release/Splitwire --demo on-mixed & pid=$!
+            sleep 10
+            import -window root screenshot-demo-on-mixed.png
+            kill $pid
+          '
+
+      - name: Upload screenshot
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshot-demo-linux
+          path: windows/screenshot-demo-on-mixed.png
+          if-no-files-found: warn
+
+      - name: Package
+        run: |
+          stage=package/Splitwire
+          rm -rf package
+          mkdir -p "$stage"
+          cp target/release/Splitwire dist/ciadpi dist/LICENSE-ByeDPI.txt "$stage/"
+          cp ../linux/README-Linux.txt ../linux/get-warp.sh "../linux/Start here.png" ../install.sh "$stage/"
+          cp ../LICENSE "$stage/LICENSE.txt"
+          cp app/icons/128x128@2x.png "$stage/icon.png"
+          chmod 755 "$stage/Splitwire" "$stage/ciadpi" "$stage/get-warp.sh" "$stage/install.sh"
+          tar -czf package/Splitwire-linux-x64.tar.gz -C package Splitwire
+          (cd package && sha256sum Splitwire-linux-x64.tar.gz > Splitwire-linux-x64.tar.gz.sha256)
+          ls -l "$stage" package
+          cat package/Splitwire-linux-x64.tar.gz.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Splitwire-linux-x64
+          path: |
+            windows/package/Splitwire-linux-x64.tar.gz
+            windows/package/Splitwire-linux-x64.tar.gz.sha256
+          if-no-files-found: error
+
+      - name: Installer (install.sh against the tarball; install, update, quit)
+        timeout-minutes: 5
+        run: |
+          export SPLITWIRE_TAR="$PWD/package/Splitwire-linux-x64.tar.gz"
+          export SPLITWIRE_DIR="$RUNNER_TEMP/sw-install"
+          export SPLITWIRE_NO_WARP=1 SPLITWIRE_NO_DEPS=1
+          dbus-run-session -- xvfb-run -a bash -c '
+            set -e
+            exe="$SPLITWIRE_DIR/Splitwire"
+            running() { pgrep -f "^$exe( |\$)" || true; }
+            log=~/.local/state/Splitwire/Splitwire.log
+            quits() { n=$(grep -c -- "---- Splitwire quit" "$log" 2>/dev/null || true); echo "${n:-0}"; }
+            # Waits until exactly one Splitwire runs, other than $1 (up to 30 s).
+            wait_new() { for i in $(seq 1 60); do p=$(running); [ "$(echo "$p" | grep -c .)" = 1 ] && [ "$p" != "${1:-}" ] && { echo "$p"; return; }; sleep 0.5; done; running; }
+            bash ../install.sh
+            for f in Splitwire ciadpi README-Linux.txt "Start here.png" get-warp.sh icon.png; do
+              test -e "$SPLITWIRE_DIR/$f" || { echo "missing $f"; exit 1; }
+            done
+            test -L ~/.local/bin/splitwire || { echo "no splitwire command"; exit 1; }
+            grep -q "^Exec=\"$exe\"" ~/.local/share/applications/io.github.arpanz.splitwire.desktop || { echo "bad desktop entry"; cat ~/.local/share/applications/io.github.arpanz.splitwire.desktop; exit 1; }
+            first=$(wait_new)
+            [ "$(echo "$first" | grep -c .)" = 1 ] || { echo "expected one Splitwire after install, got: $first"; exit 1; }
+            before=$(quits)
+            bash ../install.sh   # update: must quit the running copy and start the new one
+            second=$(wait_new "$first")
+            [ "$(echo "$second" | grep -c .)" = 1 ] && [ "$second" != "$first" ] || { echo "update did not restart Splitwire ($first -> $second)"; exit 1; }
+            [ "$(quits)" -gt "$before" ] || { echo "the old copy did not quit cleanly"; exit 1; }
+            "$exe" --quit
+            sleep 3
+            [ -z "$(running)" ] || { echo "--quit left Splitwire running"; exit 1; }
+            "$exe" --quit   # nothing running: exits at once
+            sleep 1
+            [ -z "$(running)" ] || { echo "--quit with nothing running started Splitwire"; exit 1; }
+            echo "installer ok"
+          '
+
+      - name: Attest build provenance
+        if: github.event_name != 'pull_request'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: windows/package/Splitwire-linux-x64.tar.gz
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings

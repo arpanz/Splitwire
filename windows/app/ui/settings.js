@@ -190,3 +190,8 @@ async function screenshots() {
   await invoke("window_ready");
   if (CFG.screenshot) screenshots();
 })();
+
+// Linux: some tooltips name Linux's own way of doing things.
+if (CFG.platform === "linux") {
+  for (const el of document.querySelectorAll("[data-linux-title]")) el.title = el.dataset.linuxTitle;
+}

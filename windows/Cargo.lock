@@ -3130,6 +3130,7 @@ dependencies = [
 name = "splitwire"
 version = "0.3.0"
 dependencies = [
+ "libc",
  "objc2",
  "serde",
  "serde_json",
@@ -3143,6 +3144,7 @@ dependencies = [
 name = "splitwire-core"
 version = "0.3.0"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "windows 0.61.3",

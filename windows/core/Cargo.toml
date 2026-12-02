@@ -1,11 +1,11 @@
 [package]
 name = "splitwire-core"
-description = "Splitwire for Windows: everything except the UI (proxy settings, ciadpi, PAC server, checks, WARP)"
+description = "Splitwire for Windows and Linux: everything except the UI (proxy settings, ciadpi, PAC server, checks, WARP)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-# End-to-end check on a real Windows machine (CI): `splitwire-selftest <ciadpi.exe>`.
+# End-to-end check on a real Windows or Linux machine (CI): `splitwire-selftest <ciadpi>`.
 [[bin]]
 name = "splitwire-selftest"
 path = "src/bin/selftest.rs"
@@ -28,3 +28,7 @@ windows = { version = "0.61", features = [
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_SystemInformation",
 ] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# prctl(PR_SET_PDEATHSIG) so ciadpi dies with the app, and localtime_r for the log.
+libc = "0.2"

@@ -1,9 +1,10 @@
 //! Plain-text log at %LOCALAPPDATA%\Splitwire\Splitwire.log ("yyyy-mm-dd hh:mm:ss  line"),
-//! deleted at start if over 1 MB. Thread-safe; never panics. On macOS (demo/tests): a file
-//! in the system temp dir.
+//! on Linux at $XDG_STATE_HOME/Splitwire/Splitwire.log (~/.local/state), deleted at start if
+//! over 1 MB. Thread-safe; never panics. On macOS (demo/tests): a file in the system temp dir.
 //!
-//! Timestamps: local time on Windows (GetLocalTime). Elsewhere UTC, marked with a trailing
-//! "Z" ("yyyy-mm-dd hh:mm:ssZ"), computed from the Unix clock without extra crates.
+//! Timestamps: local time on Windows (GetLocalTime) and Linux (localtime_r). Elsewhere UTC,
+//! marked with a trailing "Z" ("yyyy-mm-dd hh:mm:ssZ"), computed from the Unix clock without
+//! extra crates.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -55,7 +56,14 @@ pub fn path() -> PathBuf {
             .unwrap_or_else(std::env::temp_dir);
         base.join("Splitwire").join("Splitwire.log")
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        crate::settings::test_dir()
+            .unwrap_or_else(|| crate::settings::xdg_dir("XDG_STATE_HOME", ".local/state"))
+            .join("Splitwire")
+            .join("Splitwire.log")
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         std::env::temp_dir().join("Splitwire.log")
     }
@@ -71,7 +79,25 @@ fn timestamp() -> String {
     )
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn timestamp() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let t = now as libc::time_t;
+    // SAFETY: localtime_r only writes the tm it is given.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+        return format_utc(now);
+    }
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec
+    )
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn timestamp() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

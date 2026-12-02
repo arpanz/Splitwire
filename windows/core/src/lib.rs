@@ -39,15 +39,41 @@ pub fn open_path(path: &str) {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+        if let Ok(child) = std::process::Command::new("xdg-open").arg(path).spawn() {
+            reap(child);
+        }
     }
+}
+
+/// Waits for a started program on a thread of its own, so it leaves no zombie behind (a tray
+/// app runs for days).
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn reap(mut child: std::process::Child) {
+    let _ = std::thread::Builder::new().name("reap".into()).spawn(move || {
+        let _ = child.wait();
+    });
 }
 
 /// Runs `program` with no console window (CREATE_NO_WINDOW on Windows) and returns
 /// (exit code, stdout+stderr). Exit code -1 if it could not be started.
 pub fn run_hidden(program: &str, args: &[&str]) -> (i32, String) {
     let mut cmd = std::process::Command::new(program);
-    cmd.args(args);
+    // No stdin: a tool that asks a question (warp-cli wants its terms accepted) gets EOF and
+    // fails at once, instead of waiting on, or reading, the terminal Splitwire was started from.
+    cmd.args(args).stdin(std::process::Stdio::null());
+    // Linux: a session of its own, with no controlling terminal, so nothing it runs can open
+    // /dev/tty and ask there either.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setsid(2) is async-signal-safe; nothing else runs between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

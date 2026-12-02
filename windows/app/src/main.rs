@@ -1,7 +1,13 @@
-//! Splitwire for Windows: the Tauri shell around `splitwire_core::controller`.
+//! Splitwire for Windows and Linux: the Tauri shell around `splitwire_core::controller`.
 //!
-//! A tray icon (left click: the panel; right click: a short menu), a frameless panel above the
-//! tray and a Settings window, both plain HTML in `../ui`. The UI talks to the backend through
+//! Windows: a tray icon (left click: the panel; right click: a short menu), a frameless panel
+//! above the tray and a Settings window, both plain HTML in `../ui`.
+//!
+//! Linux: tray icons there (AppIndicator / StatusNotifierItem) only have a menu, and stock GNOME
+//! has no tray at all. So the panel is an ordinary small window (in the taskbar, closing it
+//! hides it), shown on every launch except `--autostart`; launching Splitwire again shows it.
+//! The tray icon, where there is one, carries the state as its first (disabled) menu item and
+//! "Open Splitwire". SIGTERM, SIGINT and SIGHUP quit cleanly (settings put back). The UI talks to the backend through
 //! a handful of commands and gets a full `State` in a "state" event on every change.
 //!
 //! `--demo <state>` and `--demo-settings` run the same UI on a fake `State` and never touch the
@@ -14,7 +20,7 @@ mod place;
 mod snap;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -43,6 +49,8 @@ struct Opts {
     autostart: bool,
     /// --quit: tells a running Splitwire to quit (as from its menu); the installer uses it.
     quit: bool,
+    /// Demo only: --platform linux|windows, the texts to show (default: this OS's).
+    platform: Option<String>,
 }
 
 impl Opts {
@@ -57,14 +65,15 @@ impl Opts {
                 "--theme" => o.theme = args.next().filter(|t| t == "dark" || t == "light"),
                 "--autostart" => o.autostart = true,
                 "--quit" => o.quit = true,
+                "--platform" => o.platform = args.next().filter(|p| p == "linux" || p == "windows"),
                 _ => {}
             }
         }
         if o.demo_settings && o.demo.is_none() {
             o.demo = Some("on-mixed".into());
         }
-        // The real controller only does something on Windows.
-        if o.demo.is_none() && !cfg!(windows) {
+        // The real controller only does something on Windows and Linux.
+        if o.demo.is_none() && !cfg!(any(windows, target_os = "linux")) {
             o.demo = Some("off".into());
         }
         o
@@ -79,9 +88,61 @@ impl Opts {
             "demo": self.demo,
             "screenshot": self.screenshot.is_some(),
             "fixedArgs": format!("{} -p <port>", splitwire_core::settings::FIXED_ARGS.join(" ")),
+            "platform": self.platform.as_deref().filter(|_| self.is_demo()).unwrap_or(PLATFORM),
+            "noTray": cfg!(target_os = "linux") && !self.is_demo() && !linux_has_tray(),
+            "setupCommand": splitwire_core::warp::LINUX_SETUP_COMMAND,
         });
         format!("window.__SPLITWIRE__ = {cfg};")
     }
+}
+
+/// What the UI words its steps for: "windows" or "linux". The macOS demo shows Windows unless
+/// `--platform linux` says otherwise (to look at the Linux texts on a Mac).
+const PLATFORM: &str = if cfg!(target_os = "linux") { "linux" } else { "windows" };
+
+/// A desktop that shows tray icons: something owns `org.kde.StatusNotifierWatcher` on the
+/// session bus (KDE, XFCE, Cinnamon, and GNOME with the AppIndicator extension, as Ubuntu has).
+fn linux_has_tray() -> bool {
+    static HAS: OnceLock<bool> = OnceLock::new();
+    *HAS.get_or_init(|| cfg!(target_os = "linux") && tray_library_present() && ask_bus_for_tray())
+}
+
+/// Linux: the AppIndicator library the tray icon loads at run time is installed. Without it
+/// the tray crate panics, so Splitwire goes without a tray icon (the window still works).
+fn tray_library_present() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        static PRESENT: OnceLock<bool> = OnceLock::new();
+        *PRESENT.get_or_init(|| {
+            ["libayatana-appindicator3.so.1", "libappindicator3.so.1"].iter().any(|name| {
+                let c = std::ffi::CString::new(*name).expect("no NUL");
+                // SAFETY: dlopen with a valid C string; the handle is closed right away.
+                unsafe {
+                    let h = libc::dlopen(c.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+                    if h.is_null() {
+                        false
+                    } else {
+                        libc::dlclose(h);
+                        true
+                    }
+                }
+            })
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
+fn ask_bus_for_tray() -> bool {
+    let (code, out) = splitwire_core::run_hidden(
+        "dbus-send",
+        &["--session", "--print-reply", "--dest=org.freedesktop.DBus", "/org/freedesktop/DBus",
+          "org.freedesktop.DBus.NameHasOwner", "string:org.kde.StatusNotifierWatcher"],
+    );
+    // Can't tell (no dbus-send): assume there is one rather than nag.
+    code != 0 || out.contains("boolean true")
 }
 
 // MARK: - Backend: the controller, or the demo
@@ -133,13 +194,17 @@ struct Shell {
     backend: OnceLock<Backend>,
     ui: Mutex<Ui>,
     tray: OnceLock<TrayParts>,
-    shut_down: AtomicBool,
+    /// True once everything is put back. A Mutex, so a second caller (Quit during a SIGTERM)
+    /// waits for the first to finish instead of exiting under it.
+    shut_down: Mutex<bool>,
     /// --screenshot: captures still to take before exiting.
     snaps_left: AtomicUsize,
 }
 
 struct TrayParts {
     icon: TrayIcon,
+    /// Linux: the state in words (tray icons there have no tooltip), disabled.
+    status: Option<MenuItem<tauri::Wry>>,
     /// Turn WARP on / Turn WARP off / Stop connecting / Get Cloudflare WARP…
     warp: MenuItem<tauri::Wry>,
     toggle: MenuItem<tauri::Wry>,
@@ -157,7 +222,9 @@ impl Shell {
 /// WM_ENDSESSION into RunEvent::Exit), and any other way out of the event loop. Once.
 fn shutdown_once(app: &AppHandle) {
     let shell = app.state::<Shell>();
-    if shell.shut_down.swap(true, Ordering::SeqCst) { return; }
+    let mut done = shell.shut_down.lock().unwrap_or_else(|e| e.into_inner());
+    if *done { return; }
+    *done = true;
     if let Some(b) = shell.backend.get() {
         if matches!(b, Backend::Real(_)) {
             splitwire_core::log!("quitting: restoring the proxy settings");
@@ -198,6 +265,9 @@ fn apply_state(app: &AppHandle, s: &State) {
     }
     let _ = t.icon.set_icon(Some(tray_image(icon)));
     let _ = t.icon.set_tooltip(Some(&tip));
+    if let Some(status) = &t.status {
+        let _ = status.set_text(tip.strip_prefix("Splitwire: ").unwrap_or(&tip));
+    }
     let _ = t.warp.set_text(warp_text);
     let _ = t.warp.set_enabled(warp_enabled);
     let _ = t.toggle.set_text(if on { "Turn the bypass off" } else { "Turn the bypass on" });
@@ -334,16 +404,25 @@ fn tray_image(name: &str) -> Image<'static> {
 
 fn panel(app: &AppHandle) -> Option<WebviewWindow> { app.get_webview_window(PANEL) }
 
+/// Linux: the panel is an ordinary window (see the top of this file).
+const WINDOWED_PANEL: bool = cfg!(target_os = "linux");
+
 fn create_panel(app: &AppHandle, shell: &Shell) -> tauri::Result<WebviewWindow> {
-    let w = WebviewWindowBuilder::new(app, PANEL, WebviewUrl::App("panel.html".into()))
+    let mut b = WebviewWindowBuilder::new(app, PANEL, WebviewUrl::App("panel.html".into()))
         .title("Splitwire")
-        .inner_size(PANEL_WIDTH, 420.0)
-        .resizable(false)
+        .inner_size(PANEL_WIDTH, 420.0);
+    if WINDOWED_PANEL {
+        // GTK may not resize a window that isn't resizable: on Linux it is, held to one size
+        // by its min and max size (see place_panel).
+        b = b.min_inner_size(PANEL_WIDTH, 420.0).max_inner_size(PANEL_WIDTH, 420.0);
+    }
+    let w = b
+        .resizable(WINDOWED_PANEL)
         .maximizable(false)
-        .minimizable(false)
-        .decorations(false)
-        .skip_taskbar(true)
-        .always_on_top(true)
+        .minimizable(WINDOWED_PANEL)
+        .decorations(WINDOWED_PANEL)
+        .skip_taskbar(!WINDOWED_PANEL)
+        .always_on_top(!WINDOWED_PANEL)
         .shadow(true)
         .visible(false)
         .focused(!shell.opts.is_demo())
@@ -352,12 +431,18 @@ fn create_panel(app: &AppHandle, shell: &Shell) -> tauri::Result<WebviewWindow> 
         .initialization_script(shell.opts.init_script())
         .build()?;
     let h = app.clone();
-    w.on_window_event(move |e| {
-        if let WindowEvent::Focused(false) = e {
-            // In demo mode the panel stays up: this Mac is in use, and a stray click
-            // elsewhere would hide it before it can be looked at.
+    w.on_window_event(move |e| match e {
+        // In demo mode the panel stays up: this Mac is in use, and a stray click
+        // elsewhere would hide it before it can be looked at.
+        WindowEvent::Focused(false) if !WINDOWED_PANEL => {
             if !h.state::<Shell>().opts.is_demo() { hide_panel_now(&h); }
         }
+        // Closing the window hides it; Splitwire keeps running (Quit is in the panel).
+        WindowEvent::CloseRequested { api, .. } => {
+            api.prevent_close();
+            hide_panel_now(&h);
+        }
+        _ => {}
     });
     Ok(w)
 }
@@ -379,6 +464,14 @@ fn show_panel(app: &AppHandle, anchor: Option<place::Anchor>) {
 
 fn reveal_panel(app: &AppHandle, w: &WebviewWindow) {
     let shell = app.state::<Shell>();
+    if WINDOWED_PANEL {
+        let _ = w.unminimize();
+        // Wayland lets no app raise its own window that is already open (behind others, say),
+        // but focuses a newly shown one: show it anew.
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() && w.is_visible().unwrap_or(false) {
+            let _ = w.hide();
+        }
+    }
     let _ = w.show();
     if !shell.opts.is_demo() {
         let _ = w.set_focus();
@@ -416,6 +509,17 @@ fn toggle_panel(app: &AppHandle, anchor: Option<place::Anchor>) {
 }
 
 fn place_panel(app: &AppHandle, w: &WebviewWindow, height: f64) {
+    if WINDOWED_PANEL {
+        // The window manager places it; only its height follows the content. Min and max
+        // size go with it, so it can't be resized by hand.
+        let size = tauri::Size::Logical(tauri::LogicalSize::new(PANEL_WIDTH, height.min(900.0)));
+        let _ = w.set_min_size(None::<tauri::Size>);
+        let _ = w.set_max_size(None::<tauri::Size>);
+        let _ = w.set_size(size);
+        let _ = w.set_min_size(Some(size));
+        let _ = w.set_max_size(Some(size));
+        return;
+    }
     let anchor = app.state::<Shell>().ui().anchor;
     if let Some((pos, size)) = place::frame(app, anchor, PANEL_WIDTH, height) {
         let _ = w.set_position(pos);
@@ -563,12 +667,32 @@ fn open_release(shell: tauri::State<'_, Shell>) {
 
 /// "Open WARP": the Cloudflare WARP app.
 #[tauri::command]
-fn open_warp_app(shell: tauri::State<'_, Shell>) {
+fn open_warp_app(shell: tauri::State<'_, Shell>) -> bool {
     if shell.opts.is_demo() {
         eprintln!("demo: would open the Cloudflare WARP app");
-        return;
+        return true;
     }
-    splitwire_core::warp::open_app();
+    splitwire_core::warp::open_app()
+}
+
+/// Linux, "Set up WARP": a terminal running `warp-cli registration new`, where the user reads
+/// and accepts Cloudflare's terms. False if no terminal app could be opened (the panel then
+/// shows the command to type).
+// async: off the main thread, since it waits up to 1.5 s to see each terminal start.
+#[tauri::command(async)]
+fn open_warp_setup(shell: tauri::State<'_, Shell>) -> bool {
+    if shell.opts.is_demo() {
+        eprintln!("demo: would open a terminal for `{}`", splitwire_core::warp::LINUX_SETUP_COMMAND);
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        splitwire_core::warp::open_setup_terminal()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
 }
 
 #[tauri::command]
@@ -641,7 +765,14 @@ fn build_tray(app: &AppHandle) -> tauri::Result<TrayParts> {
     let settings = MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", "Quit Splitwire", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(app, &[&warp, &toggle, &check, &sep, &help_item, &settings, &quit_item])?;
+    // Linux tray icons only open their menu: it starts with the state and a way to the panel.
+    let status = if WINDOWED_PANEL { Some(MenuItem::with_id(app, "status", "Starting…", false, None::<&str>)?) } else { None };
+    let open_item = MenuItem::with_id(app, "open", "Open Splitwire", true, None::<&str>)?;
+    let sep2 = PredefinedMenuItem::separator(app)?;
+    let menu = match &status {
+        Some(st) => Menu::with_items(app, &[st, &open_item, &sep2, &warp, &toggle, &check, &sep, &help_item, &settings, &quit_item])?,
+        None => Menu::with_items(app, &[&warp, &toggle, &check, &sep, &help_item, &settings, &quit_item])?,
+    };
     let icon = TrayIconBuilder::with_id("splitwire")
         .icon(tray_image("off"))
         .tooltip("Splitwire")
@@ -656,6 +787,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<TrayParts> {
                         shell.send(c);
                     }
                 }
+                "open" => show_panel(app, None),
                 "toggle" => shell.send(Command::Toggle),
                 "check" => shell.send(Command::CheckNow),
                 "help" => help(&shell),
@@ -670,12 +802,27 @@ fn build_tray(app: &AppHandle) -> tauri::Result<TrayParts> {
             }
         })
         .build(app)?;
-    Ok(TrayParts { icon, warp, toggle, check })
+    Ok(TrayParts { icon, status, warp, toggle, check })
 }
 
 // MARK: - Main
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    {
+        // The login entry Splitwire leaves while it has changed the proxy settings: put them back
+        // if the last session ended first, and exit (no window, no tray).
+        if std::env::args().skip(1).any(|a| a == "--recover") {
+            splitwire_core::log::init();
+            splitwire_core::controller::recover_at_login();
+            return;
+        }
+        // Blank WebKitGTK windows with some GPU drivers (NVIDIA): a panel this small doesn't
+        // need DMA-BUF rendering. Set before any thread starts.
+        if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+        }
+    }
     let opts = Opts::parse();
     let demo = opts.is_demo();
     let quit_only = opts.quit && !demo;
@@ -688,7 +835,7 @@ fn main() {
         backend: OnceLock::new(),
         ui: Mutex::new(Ui::default()),
         tray: OnceLock::new(),
-        shut_down: AtomicBool::new(false),
+        shut_down: Mutex::new(false),
         snaps_left: AtomicUsize::new(snaps),
     };
 
@@ -700,6 +847,13 @@ fn main() {
                 quit(app.clone());
                 return;
             }
+            // Linux: this runs on D-Bus's thread, and the second start waits for its answer;
+            // the window work goes to the main thread (no tray anchor: the panel is a window).
+            if WINDOWED_PANEL {
+                let h = app.clone();
+                let _ = app.run_on_main_thread(move || show_panel(&h, None));
+                return;
+            }
             let anchor = app.tray_by_id("splitwire").and_then(|t| t.rect().ok().flatten()).map(|r| place::Anchor::from_rect(&r));
             show_panel(app, anchor);
         }));
@@ -708,7 +862,7 @@ fn main() {
     let app = builder
         .manage(shell)
         .invoke_handler(tauri::generate_handler![
-            get_state, send, open_settings, show_log, get_warp, open_help, open_release, open_warp_app, quit, hide_panel, resize_panel,
+            get_state, send, open_settings, show_log, get_warp, open_help, open_release, open_warp_app, open_warp_setup, quit, hide_panel, resize_panel,
             window_ready, snap
         ])
         .setup(move |app| {
@@ -729,17 +883,26 @@ fn main() {
                 None => {
                     splitwire_core::log::init();
                     splitwire_core::log!("---- Splitwire started{}", if opts.autostart { " at login" } else { "" });
+                    let name = if cfg!(windows) { "ciadpi.exe" } else { "ciadpi" };
                     let ciadpi = std::env::current_exe()
                         .ok()
-                        .and_then(|p| p.parent().map(|d| d.join("ciadpi.exe")))
-                        .unwrap_or_else(|| PathBuf::from("ciadpi.exe"));
+                        .and_then(|p| p.parent().map(|d| d.join(name)))
+                        .unwrap_or_else(|| PathBuf::from(name));
+                    // From here on a signal quits cleanly (before, the default: nothing to put
+                    // back, and a second start waiting on the first stays killable).
+                    #[cfg(target_os = "linux")]
+                    signals::install();
                     let c = Controller::start(ciadpi, on_change(handle.clone()));
                     let _ = shell.backend.set(Backend::Real(Mutex::new(c)));
                 }
             }
 
-            let parts = build_tray(&handle)?;
-            let _ = shell.tray.set(parts);
+            if tray_library_present() {
+                let parts = build_tray(&handle)?;
+                let _ = shell.tray.set(parts);
+            } else {
+                splitwire_core::log!("no AppIndicator library (libayatana-appindicator3): no tray icon, the window only");
+            }
             create_panel(&handle, &shell)?;
             if let Some(b) = shell.backend.get() { apply_state(&handle, &b.state()); }
 
@@ -747,11 +910,25 @@ fn main() {
                 // Settings first: opening it hides the panel.
                 if opts.demo_settings || opts.screenshot.is_some() { open_settings_window(&handle); }
                 if !opts.demo_settings || opts.screenshot.is_some() { show_panel(&handle, None); }
+            } else if WINDOWED_PANEL && !opts.autostart {
+                // Opened from the app menu: there may be no tray icon to click.
+                show_panel(&handle, None);
             }
+            #[cfg(target_os = "linux")]
+            signals::watch(handle.clone());
             Ok(())
         })
-        .build(tauri::generate_context!())
-        .expect("error while building Splitwire");
+        .build(tauri::generate_context!());
+    // For example, on Linux the running Splitwire didn't answer this second start.
+    let app = match app {
+        Ok(app) => app,
+        Err(e) => {
+            splitwire_core::log::init();
+            splitwire_core::log!("error: could not start: {e}");
+            eprintln!("Splitwire could not start: {e}");
+            std::process::exit(1);
+        }
+    };
 
     app.run(|app, event| match event {
         // The last window closed (Settings, say): a tray app keeps running.
@@ -759,6 +936,106 @@ fn main() {
         RunEvent::Exit => shutdown_once(app),
         _ => {}
     });
+}
+
+/// SIGTERM, SIGINT and SIGHUP (logout, `kill`, Ctrl+C): quit the way Quit does, so the proxy
+/// settings are put back. The handler only writes a byte to a pipe (async-signal-safe); a
+/// thread reads it and asks the app to exit. Handlers reset on exec, so child processes keep
+/// the default behaviour.
+#[cfg(target_os = "linux")]
+mod signals {
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+
+    static WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+    static READ_FD: AtomicI32 = AtomicI32::new(-1);
+    static REQUESTED: AtomicBool = AtomicBool::new(false);
+
+    const SIGNALS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
+    /// Longest the quit a signal asks for may take before the process ends anyway.
+    const QUIT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(8);
+
+    /// Asks for a clean quit once. More signals while it runs (systemd sends SIGHUP right
+    /// after SIGTERM; a closed terminal sends SIGHUP and SIGTERM) don't cut it short; only a
+    /// second Ctrl+C ends the process at once.
+    extern "C" fn on_signal(sig: libc::c_int) {
+        // SAFETY: atomics, write(2) and _exit(2) are async-signal-safe; the fd stays open for
+        // the process' life.
+        unsafe {
+            let errno = *libc::__errno_location();
+            if !REQUESTED.swap(true, Ordering::SeqCst) {
+                let fd = WRITE_FD.load(Ordering::Relaxed);
+                if fd >= 0 {
+                    let b = [1u8];
+                    libc::write(fd, b.as_ptr().cast(), 1);
+                }
+            } else if sig == libc::SIGINT {
+                libc::_exit(130);
+            }
+            *libc::__errno_location() = errno;
+        }
+    }
+
+    pub fn install() {
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: pipe2 fills `fds`; sigaction reads the old handler and installs one that
+        // only does async-signal-safe things.
+        unsafe {
+            if libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) != 0 {
+                return;
+            }
+            READ_FD.store(fds[0], Ordering::Relaxed);
+            WRITE_FD.store(fds[1], Ordering::Relaxed);
+            for sig in SIGNALS {
+                // Started with SIGHUP or SIGINT ignored (nohup, a background job): keep it so.
+                let mut old: libc::sigaction = std::mem::zeroed();
+                libc::sigaction(sig, std::ptr::null(), &mut old);
+                if sig != libc::SIGTERM && old.sa_sigaction == libc::SIG_IGN {
+                    continue;
+                }
+                let mut sa: libc::sigaction = std::mem::zeroed();
+                sa.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as usize;
+                sa.sa_flags = libc::SA_RESTART;
+                libc::sigemptyset(&mut sa.sa_mask);
+                libc::sigaction(sig, &sa, std::ptr::null_mut());
+            }
+        }
+    }
+
+    pub fn watch(app: tauri::AppHandle) {
+        let fd = READ_FD.load(Ordering::Relaxed);
+        if fd < 0 {
+            return;
+        }
+        let _ = std::thread::Builder::new().name("splitwire-signals".into()).spawn(move || {
+            let mut b = [0u8; 1];
+            loop {
+                // SAFETY: reads one byte into `b` from our own pipe.
+                let n = unsafe { libc::read(fd, b.as_mut_ptr().cast(), 1) };
+                if n == 1 {
+                    splitwire_core::log!("signal received: quitting");
+                    // A quit that hangs (a settings tool that doesn't answer) must not keep
+                    // the process: end it after QUIT_DEADLINE, whatever is still running.
+                    let _ = std::thread::Builder::new().name("splitwire-quit-deadline".into()).spawn(|| {
+                        std::thread::sleep(QUIT_DEADLINE);
+                        splitwire_core::log!("quitting took too long: ending now");
+                        // SAFETY: plain _exit(2).
+                        unsafe { libc::_exit(1) };
+                    });
+                    // Put things back here and now: at logout the desktop allows about 5 s,
+                    // and the display going away ends a GTK app at once (_exit), before the
+                    // event loop would get to RunEvent::Exit.
+                    super::shutdown_once(&app);
+                    for w in tauri::Manager::webview_windows(&app).values() { let _ = w.hide(); }
+                    app.exit(0);
+                    return;
+                }
+                if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return;
+            }
+        });
+    }
 }
 
 #[cfg(test)]

@@ -20,7 +20,7 @@ use splitwire_core::settings::DEFAULT_FLAGS;
 pub const STATES: &[&str] = &[
     "off", "starting", "on-mixed", "warp-on", "warp-connecting", "warp-trying", "warp-looking", "both-on",
     "warp-missing", "warp-downloading", "warp-download-hotspot", "warp-installing", "download-blocked", "download-signin",
-    "install-failed", "install-busy", "checking", "not-responding", "not-set-up", "setup-status", "refused",
+    "install-failed", "install-busy", "install-no-password", "install-unsupported", "checking", "not-responding", "not-set-up", "setup-status", "refused",
     "warp-setup", "warp-reconnecting", "warp-restoring", "hotspot", "hotspot-again", "hotspot-running", "hotspot-setup",
     "hotspot-connected", "hotspot-not-set-up",
     "setup-done", "setup-done-on", "setup-done-waiting", "setup-done-off", "after-hotspot", "after-hotspot-connecting",
@@ -211,6 +211,10 @@ fn sample(name: &str) -> State {
         }
         "install-failed" => { s.warp = missing(GetWarp::Idle); s.warp.problem = Some(Problem::InstallFailed { code: Some(1603) }); }
         "install-busy" => { s.warp = missing(GetWarp::Idle); s.warp.problem = Some(Problem::InstallFailed { code: Some(1618) }); }
+        // Linux (`--platform linux`): no password dialog (pkexec 127), and a Linux Cloudflare
+        // doesn't package WARP for (get-warp.sh 10).
+        "install-no-password" => { s.warp = missing(GetWarp::Idle); s.warp.problem = Some(Problem::InstallFailed { code: Some(127) }); }
+        "install-unsupported" => { s.warp = missing(GetWarp::Idle); s.warp.problem = Some(Problem::InstallFailed { code: Some(10) }); }
         "checking" => { s.warp.loaded = false; s.warp.status = None; }
         "not-responding" => s.warp.status = None,
         "not-set-up" => {

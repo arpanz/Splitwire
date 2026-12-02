@@ -24,6 +24,13 @@ let sitesAnim = 0;       // generation of the sites card animation; an older one
 const WARP_MB = 70;      // the Windows installer, about (Cloudflare's size, not measured each time)
 const WARP_PAGE = "one.one.one.one";
 const ALLOW = "“Do you want to allow this app to make changes to your device?”";
+// Linux: WARP comes from Cloudflare's package repository and is set up with warp-cli in a
+// terminal (it has no terms screen of its own). The backend says which platform this is.
+const LINUX = CFG.platform === "linux";
+const SETUP_CMD = CFG.setupCommand || "warp-cli registration new";
+/** Shown when Linux has no password dialog to install WARP with (the same script install.sh runs). */
+const GET_WARP_CMD = "curl -fsSL https://raw.githubusercontent.com/arpanz/Splitwire/main/linux/get-warp.sh | sudo sh";
+let noTerminal = false;  // Linux: "Set up WARP" found no terminal app to open
 
 // ---------- Derived state ----------
 
@@ -92,11 +99,14 @@ function liveOf(a, text) {
 // ---------- The WARP card ----------
 
 const B = {
-  getWarp: { id: "get-warp", title: "Get Cloudflare WARP", primary: true, wide: true, tip: `Downloads Cloudflare's WARP installer (about ${WARP_MB} MB) and starts it` },
+  getWarp: { id: "get-warp", title: "Get Cloudflare WARP", primary: true, wide: true,
+    tip: LINUX ? "Installs Cloudflare's cloudflare-warp package from Cloudflare's own repository. Asks for your password."
+      : `Downloads Cloudflare's WARP installer (about ${WARP_MB} MB) and starts it` },
   getAgain: { id: "get-warp", title: "Try again", primary: true },
   connect: { id: "warp-connect", title: "Turn WARP on", primary: true },
   connectAgain: { id: "warp-connect", title: "Try again", primary: true },
   openWarp: { id: "open-warp", title: "Open WARP", primary: true },
+  setupWarp: { id: "setup-warp", title: "Set up WARP", primary: true, tip: `Opens a terminal running ${SETUP_CMD}` },
   ok: { id: "dismiss", title: "OK", primary: true },
 };
 const secondary = (b) => ({ ...b, primary: false });
@@ -138,6 +148,11 @@ function warpView(s) {
   if (step(s) === "turning_off") return { orb: "busy", icon: ICON.cloud, head: "Turning off…", sub: "", sw: sw(false, true) };
   if (!a && !w.loaded) return { orb: "off", icon: ICON.cloud, head: "Checking WARP…", sub: "One moment.", sw: sw(false, true) };
   if (!a && st == null) {
+    if (LINUX) {
+      return { orb: "error", icon: ICON.cloudBang, head: "WARP isn't responding",
+        sub: "Cloudflare WARP's service isn't running, or doesn't answer. This card updates by itself.", sw: sw(false, true),
+        card: { steps: [{ text: "Open a terminal and type:", cmd: "sudo systemctl enable --now warp-svc" }, "Wait a few seconds.", "Still here? Restart your computer."] } };
+    }
     return { orb: "error", icon: ICON.cloudBang, head: "WARP isn't responding",
       sub: "The Cloudflare WARP app isn't running, or doesn't answer. This card updates by itself.", sw: sw(false, true),
       card: { steps: ["Open the Cloudflare WARP app (Start menu).", "Wait a few seconds.", "Still here? Restart your computer."],
@@ -181,6 +196,12 @@ function warpView(s) {
   }
   if (st === "Connected") {
     if (w.full_tunnel) return { orb: "on", icon: ICON.cloudCheck, head: "WARP is on", sub: "Blocked sites and apps should work now.", sw: sw(true, false) };
+    if (LINUX) {
+      return { orb: "partly", icon: ICON.cloud, tip: w.mode ? `Mode: ${w.mode}` : "", head: "WARP is on, but only partly",
+        sub: "Cloudflare WARP is in a mode that doesn't carry all your internet, so blocked sites may stay blocked.",
+        sw: sw(true, false),
+        card: { steps: [{ text: "Open a terminal and type:", cmd: "warp-cli mode warp" }, "Come back here. This card updates by itself."] } };
+    }
     return { orb: "partly", icon: ICON.cloud, tip: w.mode ? `Mode: ${w.mode}` : "", head: "WARP is on, but only partly",
       sub: "The Cloudflare WARP app is in a mode that doesn't carry all your internet, so blocked sites may stay blocked.",
       sw: sw(true, false),
@@ -202,6 +223,7 @@ function warpView(s) {
 
 /** WARP isn't installed: get it (W01-W05). */
 function missingView(s) {
+  if (LINUX) return missingViewLinux(s);
   const w = s.warp, p = w.problem;
   const base = { orb: "missing", icon: ICON.cloudSlash, sw: null };
   if (w.get === "downloading") {
@@ -248,8 +270,74 @@ function missingView(s) {
     card: { buttons: [B.getWarp] } };
 }
 
+/** Linux: WARP isn't installed. "Get Cloudflare WARP" runs get-warp.sh as root through pkexec,
+ * which adds Cloudflare's package repository and installs cloudflare-warp. */
+function missingViewLinux(s) {
+  const w = s.warp, p = w.problem;
+  const base = { orb: "missing", icon: ICON.cloudSlash, sw: null };
+  const afterwards = "Then click Set up WARP here and accept Cloudflare's terms.";
+  if (w.get !== "idle") {
+    return { ...base, head: "Installing Cloudflare WARP…",
+      sub: "Enter your password in the window that asks for it. Installing takes a minute or two. You can close this panel.",
+      card: { note: w.hotspot_trip ? "Stay on your phone's hotspot until WARP is on." : "Can't see the password window? It may be behind this one.",
+        buttons: [{ id: "get-warp", title: "Installing…", primary: true, wide: true, disabled: true }] } };
+  }
+  if (p && p.kind === "download_blocked") {
+    return { ...base, orb: "error", icon: ICON.cloudBang, head: "WARP didn't install",
+      sub: "This network may block Cloudflare's package server. You only need to do this once: use your phone's hotspot, and stay on it until WARP is on.",
+      card: { pic: "wide", steps: [
+        "Turn on your phone's hotspot and connect this computer to it.",
+        "Click Try again and enter your password.",
+        `Still on the hotspot: click Set up WARP and accept Cloudflare's terms, then turn WARP on here. Wait until it says “WARP is on” or “Done. WARP is set up.”`,
+        BACK_TO_WIFI,
+      ], buttons: [B.getAgain],
+      more: { text: `Splitwire installs WARP from Cloudflare's package server (pkg.cloudflareclient.com). This network blocks it. A phone hotspot is a different network, so it works there. You can also follow the steps on ${WARP_PAGE}.`,
+        detail: p.detail } } };
+  }
+  if (p && p.kind === "install_failed") {
+    const c = p.code;
+    if (c === 1618) {
+      return { ...base, orb: "error", icon: ICON.cloudBang, head: "Another installation is running",
+        sub: "Wait until it finishes (Software Updates, say), then click Try again.", card: { buttons: [B.getAgain] } };
+    }
+    if (c === 127) {
+      return { ...base, orb: "error", icon: ICON.cloudBang, head: "Splitwire couldn't ask for your password",
+        sub: "This desktop has no password window for apps. Install WARP in a terminal instead.",
+        card: { steps: [{ text: "Open a terminal and type:", cmd: GET_WARP_CMD }, "Enter your password when it asks.", afterwards],
+          buttons: [B.getAgain], more: { text: "The command runs the same script as this button, from Splitwire's GitHub page.", detail: "pkexec exit code 127" } } };
+    }
+    if (c === 10 || c === 11) {
+      return { ...base, orb: "error", icon: ICON.cloudBang, head: "Cloudflare doesn't package WARP for this Linux",
+        sub: c === 10 ? "Cloudflare makes WARP for Ubuntu, Debian, Fedora and RHEL. This Linux uses another package manager."
+          : "Cloudflare has no WARP package for this release yet.",
+        card: { steps: [`See ${WARP_PAGE} for other ways to get WARP (on Arch Linux: the cloudflare-warp-bin package in the AUR).`,
+          "Once warp-cli works, Splitwire notices by itself."],
+          more: { text: "The bypass below works without WARP.", detail: `get-warp.sh exit code ${c}` } } };
+    }
+    return { ...base, orb: "error", icon: ICON.cloudBang, head: "Cloudflare WARP didn't install",
+      sub: "Click Try again. If it fails again, the log says why.",
+      card: { buttons: [B.getAgain],
+        more: { text: `You can also install it in a terminal: ${GET_WARP_CMD}`, detail: c == null ? "The installer couldn't start." : `Exit code ${c}` } } };
+  }
+  return { ...base, head: "Get Cloudflare WARP first",
+    sub: "WARP is free from Cloudflare. Splitwire installs it from Cloudflare's own package server (your computer asks for your password), then turns it on for you. The bypass below works without it.",
+    card: { buttons: [B.getWarp] } };
+}
+
 /** W08: WARP's own setup (its terms) isn't done. */
 function notSetUpView(s, detail) {
+  if (LINUX) {
+    return { orb: "error", icon: ICON.cloudBang, head: "Finish WARP's setup first",
+      sub: "WARP needs a one-time setup: you accept Cloudflare's terms in a terminal.",
+      sw: { on: false, disabled: false },
+      card: { steps: [
+        noTerminal ? { text: "No terminal app opened. Open one yourself and type:", cmd: SETUP_CMD } : "Click Set up WARP. A terminal opens.",
+        "Read Cloudflare's terms and type y to accept them. Then close the terminal.",
+        "Come back here and turn WARP on. Wait until it says “WARP is on”.",
+        "If step 2 fails on this network: connect to your phone's hotspot, do steps 1 to 3 there, then go back to your usual Wi-Fi.",
+      ], picSmall: 3, buttons: [B.setupWarp, secondary(B.connectAgain)],
+      more: { text: `WARP must register with Cloudflare once, and you accept Cloudflare's terms when it does. That step needs Cloudflare's servers, which some networks block. The terminal runs: ${SETUP_CMD}`, detail } } };
+  }
   return { orb: "error", icon: ICON.cloudBang, head: "Finish WARP's setup first", sub: "WARP needs a one-time setup in its own app.",
     sw: { on: false, disabled: false },
     card: { steps: [
@@ -302,8 +390,15 @@ function problemView(s, p) {
         more: { text: "Splitwire asks WARP to connect in a way this network lets through. This version of WARP keeps connecting the other way.",
           detail: p.version ? `WARP version ${p.version}` : null } } };
     case "disconnect_failed":
+      if (LINUX) return { ...err, head: "WARP didn't turn off", sub: "Turn it off in a terminal.", card: { steps: [{ text: "Open a terminal and type:", cmd: "warp-cli disconnect" }] } };
       return { ...err, head: "WARP didn't turn off", sub: "Open the Cloudflare WARP app and turn it off there.", card: { buttons: [B.openWarp] } };
     default: // "refused", and anything newer than this page
+      if (LINUX) {
+        return { ...err, head: "WARP didn't turn on",
+          sub: "Cloudflare WARP didn't start the connection. Try again; the technical details below have WARP's own words.",
+          card: { buttons: [B.connectAgain],
+            more: p.detail ? { text: "Splitwire asked Cloudflare WARP (warp-cli connect) to turn on, and it said no.", detail: p.detail } : null } };
+      }
       return { ...err, head: "WARP didn't turn on",
         sub: "The Cloudflare WARP app didn't start the connection. Open it and check whether it shows a message, then try again.",
         card: { buttons: [B.connectAgain, secondary(B.openWarp)],
@@ -330,8 +425,10 @@ function bypassView(s) {
 
 /** W27: the bypass stopped (Phase::Failed). The raw reason only under Technical details. */
 function bypassFailedCard(s) {
-  const body = "Your normal internet settings are back. Click Try again." + (s.ciadpi_blocked
-    ? " Your antivirus may have removed or blocked part of Splitwire. See “Your antivirus blocks Splitwire” in README-Windows.txt." : "");
+  const blocked = LINUX
+    ? " Part of Splitwire (ciadpi) is missing or can't run. Install Splitwire again."
+    : " Your antivirus may have removed or blocked part of Splitwire. See “Your antivirus blocks Splitwire” in README-Windows.txt.";
+  const body = "Your normal internet settings are back. Click Try again." + (s.ciadpi_blocked ? blocked : "");
   return { title: "The bypass stopped", body, buttons: [{ id: "retry", title: "Try again", primary: true }],
     more: { text: "", detail: s.phase.message || "" } };
 }
@@ -495,10 +592,14 @@ function buildCard(box, c) {
   if (c.pic === "wide") box.append(picture("wide"));
   if (c.steps && c.steps.length) {
     const ol = node("ol", "steps");
-    c.steps.forEach((t, i) => {
+    c.steps.forEach((st, i) => {
       const li = node("li", i === c.current ? "current" : "");
       if (c.picSmall === i) { li.classList.add("with-pic"); li.append(picture("small")); }
-      li.append(node("div", "step-text", t));
+      // A step is its text, or { text, cmd }: a command to type, shown so it can be copied.
+      const t = typeof st === "string" ? st : st.text;
+      const text = node("div", "step-text", t);
+      if (st.cmd) text.append(commandBlock(st.cmd));
+      li.append(text);
       if (c.liveAt === i) liveHome = li;
       ol.append(li);
     });
@@ -767,6 +868,10 @@ const ACTIONS = {
   dismiss: () => send("dismiss_notice"),
   "get-warp": () => invoke("get_warp"),
   "open-warp": () => invoke("open_warp_app").catch(console.error),
+  "setup-warp": () => invoke("open_warp_setup").then((opened) => {
+    noTerminal = !opened;
+    if (S) render(S);
+  }).catch(console.error),
   help: () => invoke("open_help").catch(console.error),
   "dismiss-update": () => send("dismiss_update"),
   "open-release": () => invoke("open_release").catch(console.error),
@@ -824,6 +929,7 @@ document.addEventListener("keydown", (e) => {
     b.innerHTML = `${icon}<span>${text}</span>`;
   }
   $("refresh").innerHTML = ICON.refresh;
+  $("tray-note").hidden = !CFG.noTray;
   $("chevron").innerHTML = ICON.chevron;
 })();
 

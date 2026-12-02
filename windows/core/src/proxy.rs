@@ -5,7 +5,16 @@
 //!
 //! Connections: `None` is the LAN (default) connection; `Some(name)` is a RAS/VPN/dial-up
 //! phonebook entry (WinINet uses that entry's settings while it is connected).
-//! On non-Windows everything is a stub: `connections()` is empty, set/restore return Err.
+//!
+//! Linux (`linux` below): `None` is the desktop's own proxy setting, GNOME's
+//! (`gsettings org.gnome.system.proxy`, also used by Cinnamon, MATE, Budgie, XFCE and by
+//! Firefox and Chrome there) or, in a KDE Plasma session, KDE's (`kioslaverc`). In a KDE
+//! session GNOME's setting is changed too, as `Some("GNOME")`, for GTK apps and Firefox. The
+//! desktop's modes map onto the same PROXY_TYPE_* flags, so the snapshot, restore and
+//! read-back rules below are shared with Windows.
+//!
+//! Elsewhere (macOS demo and tests) everything is a stub: `connections()` is empty, set/restore
+//! return Err.
 
 use serde::{Deserialize, Serialize};
 
@@ -33,7 +42,11 @@ pub fn connections() -> Vec<Option<String>> {
         }
         out
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::connections()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         Vec::new()
     }
@@ -44,7 +57,11 @@ pub fn get(connection: Option<&str>) -> Result<ConnSettings, String> {
     {
         win::get(connection)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::get(connection)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = connection;
         Err(UNSUPPORTED.into())
@@ -59,7 +76,11 @@ pub fn set_pac(connection: Option<&str>, url: &str) -> Result<(), String> {
     {
         win::set_pac(connection, url)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::set_pac(connection, url)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (connection, url);
         Err(UNSUPPORTED.into())
@@ -73,24 +94,34 @@ pub fn restore(prev: &ConnSettings) -> Result<(), String> {
     {
         win::restore(prev)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::restore(prev)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = prev;
         Err(UNSUPPORTED.into())
     }
 }
 
-#[cfg(not(windows))]
-const UNSUPPORTED: &str = "proxy settings can only be changed on Windows";
+#[cfg(not(any(windows, target_os = "linux")))]
+const UNSUPPORTED: &str = "proxy settings can only be changed on Windows and Linux";
 
 pub const PROXY_TYPE_DIRECT: u32 = 1;
 pub const PROXY_TYPE_PROXY: u32 = 2;
 pub const PROXY_TYPE_AUTO_PROXY_URL: u32 = 4;
 pub const PROXY_TYPE_AUTO_DETECT: u32 = 8;
+/// Linux only, KDE's "Use system proxy configuration" (environment variables). No WinINet bit.
+pub const PROXY_TYPE_ENV: u32 = 0x100;
+/// Linux only, a marker, not a setting: the snapshot was read from KDE's proxy setting. With
+/// connection None (the desktop's own setting, which depends on the session), it makes
+/// `restore` put the snapshot back where it came from, even in a session of another desktop.
+pub const PROXY_FROM_KDE: u32 = 0x200;
 
 /// The flags and autoconfig URL `restore` writes for `prev`: our own PAC URL counts as none,
 /// AUTO_PROXY_URL goes with it, and DIRECT is always set.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 fn restored_flags_and_url(prev: &ConnSettings) -> (u32, Option<String>) {
     let url = if is_ours(prev.autoconfig_url.as_deref()) { None } else { prev.autoconfig_url.clone() };
     let url = url.filter(|u| !u.is_empty());
@@ -102,13 +133,13 @@ fn restored_flags_and_url(prev: &ConnSettings) -> (u32, Option<String>) {
 }
 
 /// The flags `set_pac` writes: auto-detect and the manual proxy off, PAC on.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 fn pac_flags() -> u32 {
     PROXY_TYPE_DIRECT | PROXY_TYPE_AUTO_PROXY_URL
 }
 
 /// True if `now` (read back) shows the PAC `url` in effect.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 fn pac_applied(now: &ConnSettings, url: &str) -> bool {
     now.autoconfig_url.as_deref() == Some(url)
         && now.flags & PROXY_TYPE_AUTO_PROXY_URL != 0
@@ -126,9 +157,74 @@ pub fn active_vpn() -> Option<String> {
     {
         win::active_vpn()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::active_vpn()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         None
+    }
+}
+
+/// Set when the app quits: from then on a settings tool gets little time (Linux), since a
+/// logout allows about 5 s in all.
+static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_quitting(quitting: bool) {
+    QUITTING.store(quitting, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Linux: puts back only the setup-script address of `prev`, leaving the mode as it is now
+/// (the desktop's settings app switched it while our address stayed). Elsewhere unsupported.
+pub fn restore_url_only(prev: &ConnSettings) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::restore_url_only(prev)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = prev;
+        Err("not supported here".into())
+    }
+}
+
+/// Whether snapshot `snap` is of `connection` as it is now. On Linux the desktop's own setting
+/// (None) is KDE's or GNOME's depending on the session, so a snapshot taken in another
+/// session's desktop is of another setting.
+pub fn same_setting(snap: &ConnSettings, connection: &Option<String>) -> bool {
+    if snap.connection != *connection {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if connection.is_none() {
+        return linux::primary_is_kde() == (snap.flags & PROXY_FROM_KDE != 0);
+    }
+    true
+}
+
+/// Reads the setting `prev` was taken from, now (for "is it still ours?"). Unlike
+/// `get(prev.connection)`, on Linux this is the same desktop's setting even when the session's
+/// desktop has changed since.
+pub fn current(prev: &ConnSettings) -> Result<ConnSettings, String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::current(prev)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        get(prev.connection.as_deref())
+    }
+}
+
+/// A connection's name for the log and messages.
+pub fn label(connection: Option<&str>) -> String {
+    match connection {
+        #[cfg(target_os = "linux")]
+        None => linux::primary_label(),
+        #[cfg(not(target_os = "linux"))]
+        None => "LAN".into(),
+        Some(n) => n.to_string(),
     }
 }
 
@@ -416,6 +512,470 @@ mod win {
     }
 }
 
+// -- Linux -------------------------------------------------------------------------------------
+
+/// The desktop settings' text forms, as plain functions so they're tested on every platform.
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod desk {
+    use super::{PROXY_TYPE_AUTO_DETECT, PROXY_TYPE_AUTO_PROXY_URL, PROXY_TYPE_DIRECT, PROXY_TYPE_ENV, PROXY_TYPE_PROXY};
+
+    /// A GVariant string as `gsettings get` prints it ('text', or "text" when it holds a ').
+    /// None if it isn't one.
+    pub fn parse_gvariant_string(out: &str) -> Option<String> {
+        let t = out.trim();
+        let t = t.strip_prefix("@s ").unwrap_or(t);
+        let quote = t.chars().next().filter(|c| *c == '\'' || *c == '"')?;
+        let inner = t.strip_prefix(quote)?.strip_suffix(quote)?;
+        let mut s = String::new();
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                if let Some(n) = chars.next() {
+                    s.push(n);
+                }
+            } else {
+                s.push(c);
+            }
+        }
+        Some(s)
+    }
+
+    /// `text` as a GVariant string for `gsettings set`.
+    pub fn gvariant_string(text: &str) -> String {
+        format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'"))
+    }
+
+    /// GNOME's mode and autoconfig URL as flags. "auto" with no URL is WPAD (auto-detect).
+    pub fn gnome_flags(mode: &str, url: Option<&str>) -> u32 {
+        match mode {
+            "manual" => PROXY_TYPE_DIRECT | PROXY_TYPE_PROXY,
+            "auto" if url.is_some_and(|u| !u.is_empty()) => PROXY_TYPE_DIRECT | PROXY_TYPE_AUTO_PROXY_URL,
+            "auto" => PROXY_TYPE_DIRECT | PROXY_TYPE_AUTO_DETECT,
+            _ => PROXY_TYPE_DIRECT,
+        }
+    }
+
+    /// The GNOME mode to write for `flags` (the inverse of `gnome_flags`).
+    pub fn gnome_mode(flags: u32) -> &'static str {
+        if flags & (PROXY_TYPE_AUTO_PROXY_URL | PROXY_TYPE_AUTO_DETECT) != 0 {
+            "auto"
+        } else if flags & PROXY_TYPE_PROXY != 0 {
+            "manual"
+        } else {
+            "none"
+        }
+    }
+
+    /// KDE's ProxyType (0 none, 1 manual, 2 PAC script, 3 WPAD, 4 environment variables) as flags.
+    pub fn kde_flags(proxy_type: &str) -> u32 {
+        PROXY_TYPE_DIRECT
+            | match proxy_type.trim() {
+                "1" => PROXY_TYPE_PROXY,
+                "2" => PROXY_TYPE_AUTO_PROXY_URL,
+                "3" => PROXY_TYPE_AUTO_DETECT,
+                "4" => PROXY_TYPE_ENV,
+                _ => 0,
+            }
+    }
+
+    /// The KDE ProxyType to write for `flags` (the inverse of `kde_flags`).
+    pub fn kde_type(flags: u32) -> &'static str {
+        if flags & PROXY_TYPE_AUTO_PROXY_URL != 0 {
+            "2"
+        } else if flags & PROXY_TYPE_AUTO_DETECT != 0 {
+            "3"
+        } else if flags & PROXY_TYPE_PROXY != 0 {
+            "1"
+        } else if flags & PROXY_TYPE_ENV != 0 {
+            "4"
+        } else {
+            "0"
+        }
+    }
+
+    /// Splits one line of `nmcli -t` output on unescaped colons (nmcli writes `\:` and `\\`).
+    pub fn nmcli_fields(line: &str) -> Vec<String> {
+        let mut out = vec![String::new()];
+        let mut chars = line.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => {
+                    if let Some(n) = chars.next() {
+                        out.last_mut().unwrap().push(n);
+                    }
+                }
+                ':' => out.push(String::new()),
+                _ => out.last_mut().unwrap().push(c),
+            }
+        }
+        out
+    }
+
+    /// The first active VPN in `nmcli -t -f NAME,TYPE,DEVICE connection show --active`: a VPN
+    /// or WireGuard connection, never Cloudflare WARP's own interface.
+    pub fn active_vpn_in(nmcli: &str) -> Option<String> {
+        nmcli.lines().find_map(|line| {
+            let f = nmcli_fields(line);
+            let (name, kind, device) = (f.first()?, f.get(1)?, f.get(2).map(String::as_str).unwrap_or(""));
+            let vpn = kind == "vpn" || kind == "wireguard";
+            let warp = device.eq_ignore_ascii_case("CloudflareWARP") || name.eq_ignore_ascii_case("CloudflareWARP");
+            (vpn && !warp && !name.is_empty()).then(|| name.clone())
+        })
+    }
+
+    /// KDE Plasma session, from XDG_CURRENT_DESKTOP ("KDE", or a list like "ubuntu:KDE").
+    pub fn is_kde(current_desktop: &str) -> bool {
+        current_desktop.split(':').any(|d| d.eq_ignore_ascii_case("KDE"))
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::desk;
+    use super::{pac_applied, restored_flags_and_url, ConnSettings, PROXY_FROM_KDE};
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+
+    const SCHEMA: &str = "org.gnome.system.proxy";
+    const GNOME: &str = "GNOME";
+    const KDE: &str = "KDE";
+    const KDE_GROUP: &str = "Proxy Settings";
+    const KDE_SCRIPT: &str = "Proxy Config Script";
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Backend { Gnome, Kde }
+
+    /// The first of `names` found in the usual bin directories.
+    fn which(names: &[&str]) -> Option<PathBuf> {
+        let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+        for d in ["/usr/bin", "/bin", "/usr/local/bin"] {
+            dirs.push(PathBuf::from(d));
+        }
+        names.iter().flat_map(|n| dirs.iter().map(move |d| d.join(n))).find(|p| p.is_file())
+    }
+
+    /// Longest a settings tool may take: gsettings waits up to 25 s for a dconf service that
+    /// doesn't answer. While quitting (a logout allows about 5 s in all) much less; otherwise
+    /// time for a slow start at login.
+    fn run_timeout() -> std::time::Duration {
+        let quitting = super::QUITTING.load(std::sync::atomic::Ordering::SeqCst);
+        std::time::Duration::from_secs(if quitting { 2 } else { 10 })
+    }
+
+    /// Runs a tool: Ok(stdout) on exit 0, else Err(stderr or why). Stdout alone: GLib prints
+    /// warnings on stderr. Killed after RUN_TIMEOUT.
+    fn run(program: &PathBuf, args: &[&str]) -> Result<String, String> {
+        let child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("could not run {}: {e}", program.display()))?;
+        let pid = child.id();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = std::thread::Builder::new().name("proxy-tool".into()).spawn(move || {
+            let _ = tx.send(child.wait_with_output());
+        });
+        let timeout = run_timeout();
+        let out = match rx.recv_timeout(timeout) {
+            Ok(r) => r.map_err(|e| format!("could not run {}: {e}", program.display()))?,
+            Err(_) => {
+                // SAFETY: kill(2) on our own child, not yet reaped (its waiting thread reaps it).
+                unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+                return Err(format!("{} {} did not finish within {} s", program.display(), args.join(" "), timeout.as_secs()));
+            }
+        };
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        } else {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            Err(format!("{} {} failed: {}", program.display(), args.join(" "), if err.is_empty() { out.status.to_string() } else { err }))
+        }
+    }
+
+    fn gsettings() -> Option<PathBuf> { which(&["gsettings"]) }
+
+    /// Whether GNOME's proxy schema is installed (it is wherever GTK apps are, KDE included):
+    /// Some(answer), or None if gsettings failed or was too slow to tell. Only an answer is
+    /// kept (quitting has no time to spare); after None the next call asks again.
+    fn gnome_probe() -> Option<bool> {
+        static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if let Some(a) = AVAILABLE.get() {
+            return Some(*a);
+        }
+        let answer = match gsettings() {
+            None => false,
+            Some(g) => match run(&g, &["list-keys", SCHEMA]) {
+                Ok(o) => o.lines().any(|l| l.trim() == "autoconfig-url"),
+                Err(e) => {
+                    crate::log!("could not check GNOME's proxy setting: {e}");
+                    return None;
+                }
+            },
+        };
+        Some(*AVAILABLE.get_or_init(|| answer))
+    }
+
+    fn gnome_available() -> bool {
+        gnome_probe() == Some(true)
+    }
+
+    fn kwrite() -> Option<PathBuf> { which(&["kwriteconfig6", "kwriteconfig5"]) }
+    fn kread() -> Option<PathBuf> { which(&["kreadconfig6", "kreadconfig5"]) }
+
+    fn kde_session() -> bool {
+        desk::is_kde(&std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default())
+    }
+
+    /// The desktop's own setting: KDE's in a Plasma session that has its tools, else GNOME's.
+    /// Worked out once: the session's desktop doesn't change while Splitwire runs.
+    fn primary() -> Option<Backend> {
+        static PRIMARY: std::sync::OnceLock<Option<Backend>> = std::sync::OnceLock::new();
+        if let Some(p) = PRIMARY.get() {
+            return *p;
+        }
+        let p = if kde_session() && kwrite().is_some() && kread().is_some() {
+            Some(Backend::Kde)
+        } else {
+            match gnome_probe() {
+                Some(true) => Some(Backend::Gnome),
+                Some(false) => None,
+                None => return None, // no answer: not kept, asked again next time
+            }
+        };
+        *PRIMARY.get_or_init(|| p)
+    }
+
+    /// The setting a snapshot came from: its marker for the desktop's own setting (None), else
+    /// its name.
+    fn backend_of(prev: &ConnSettings) -> Result<Backend, String> {
+        match prev.connection.as_deref() {
+            None if prev.flags & PROXY_FROM_KDE != 0 => Ok(Backend::Kde),
+            None => Ok(Backend::Gnome),
+            Some(name) => backend(Some(name)),
+        }
+    }
+
+    fn label_of(b: Backend) -> &'static str {
+        match b {
+            Backend::Kde => "KDE's proxy settings",
+            Backend::Gnome => "the system proxy settings",
+        }
+    }
+
+    fn backend(connection: Option<&str>) -> Result<Backend, String> {
+        match connection {
+            None => primary().ok_or_else(|| {
+                "this desktop has no system proxy setting Splitwire can change (it uses GNOME's or KDE's)".to_string()
+            }),
+            Some(GNOME) => Ok(Backend::Gnome),
+            Some(KDE) => Ok(Backend::Kde),
+            Some(other) => Err(format!("unknown proxy setting {other}")),
+        }
+    }
+
+    pub(super) fn primary_label() -> String {
+        label_of(primary().unwrap_or(Backend::Gnome)).into()
+    }
+
+    pub(super) fn connections() -> Vec<Option<String>> {
+        let mut out = vec![None];
+        if primary() == Some(Backend::Kde) && gnome_available() {
+            out.push(Some(GNOME.to_string()));
+        }
+        out
+    }
+
+    // GNOME
+
+    fn gnome_get_key(g: &PathBuf, key: &str) -> Result<String, String> {
+        let out = run(g, &["get", SCHEMA, key])?;
+        desk::parse_gvariant_string(&out).ok_or_else(|| format!("unexpected value of {SCHEMA} {key}: {}", out.trim()))
+    }
+
+    fn gnome_get(connection: Option<&str>) -> Result<ConnSettings, String> {
+        let g = gsettings().ok_or("gsettings is missing")?;
+        let mode = gnome_get_key(&g, "mode")?;
+        let url = Some(gnome_get_key(&g, "autoconfig-url")?).filter(|u| !u.is_empty());
+        Ok(ConnSettings {
+            connection: connection.map(str::to_string),
+            flags: desk::gnome_flags(&mode, url.as_deref()),
+            proxy_server: None,
+            proxy_bypass: None,
+            autoconfig_url: url,
+        })
+    }
+
+    /// To "auto": the URL first, then the mode (never "auto" with the wrong URL). Otherwise the
+    /// mode first: stopped halfway, the setting is then off our PAC already, with only our
+    /// address left, which `restore_url_only` puts back.
+    fn gnome_write(flags: u32, url: Option<&str>) -> Result<(), String> {
+        let g = gsettings().ok_or("gsettings is missing")?;
+        let mode = desk::gnome_mode(flags);
+        let set_url = || run(&g, &["set", SCHEMA, "autoconfig-url", &desk::gvariant_string(url.unwrap_or(""))]);
+        let set_mode = || run(&g, &["set", SCHEMA, "mode", &desk::gvariant_string(mode)]);
+        if mode == "auto" {
+            set_url()?;
+            set_mode()?;
+        } else {
+            set_mode()?;
+            set_url()?;
+        }
+        Ok(())
+    }
+
+    // KDE
+
+    fn kde_read(key: &str) -> Result<String, String> {
+        let k = kread().ok_or("kreadconfig is missing")?;
+        Ok(run(&k, &["--file", "kioslaverc", "--group", KDE_GROUP, "--key", key])?.trim_end_matches('\n').to_string())
+    }
+
+    fn kde_write(key: &str, value: &str) -> Result<(), String> {
+        let k = kwrite().ok_or("kwriteconfig is missing")?;
+        run(&k, &["--file", "kioslaverc", "--group", KDE_GROUP, "--key", key, value]).map(|_| ())
+    }
+
+    /// Tells running KDE apps to read the proxy settings again.
+    fn kde_notify() {
+        if let Some(d) = which(&["dbus-send"]) {
+            if let Err(e) = run(&d, &["--type=signal", "/KIO/Scheduler", "org.kde.KIO.Scheduler.reparseSlaveConfiguration", "string:"]) {
+                crate::log!("could not tell KDE apps about the proxy change: {e}");
+            }
+        }
+    }
+
+    fn kde_get(connection: Option<&str>) -> Result<ConnSettings, String> {
+        let ty = kde_read("ProxyType")?;
+        let url = Some(kde_read(KDE_SCRIPT)?).filter(|u| !u.trim().is_empty());
+        Ok(ConnSettings {
+            connection: connection.map(str::to_string),
+            flags: desk::kde_flags(&ty) | PROXY_FROM_KDE,
+            proxy_server: None,
+            proxy_bypass: None,
+            autoconfig_url: url,
+        })
+    }
+
+    /// In the same order as `gnome_write`.
+    fn kde_set(flags: u32, url: Option<&str>) -> Result<(), String> {
+        let ty = desk::kde_type(flags);
+        if matches!(ty, "2" | "3") {
+            kde_write(KDE_SCRIPT, url.unwrap_or(""))?;
+            kde_write("ProxyType", ty)?;
+        } else {
+            kde_write("ProxyType", ty)?;
+            kde_write(KDE_SCRIPT, url.unwrap_or(""))?;
+        }
+        kde_notify();
+        Ok(())
+    }
+
+    // Both
+
+    fn get_from(b: Backend, connection: Option<&str>) -> Result<ConnSettings, String> {
+        match b {
+            Backend::Gnome => gnome_get(connection),
+            Backend::Kde => kde_get(connection),
+        }
+    }
+
+    pub(super) fn get(connection: Option<&str>) -> Result<ConnSettings, String> {
+        get_from(backend(connection)?, connection)
+    }
+
+    pub(super) fn current(prev: &ConnSettings) -> Result<ConnSettings, String> {
+        get_from(backend_of(prev)?, prev.connection.as_deref())
+    }
+
+    pub(super) fn set_pac(connection: Option<&str>, url: &str) -> Result<(), String> {
+        let b = backend(connection)?;
+        let flags = super::pac_flags();
+        match b {
+            Backend::Gnome => gnome_write(flags, Some(url))?,
+            Backend::Kde => kde_set(flags, Some(url))?,
+        }
+        let now = get(connection)?;
+        if pac_applied(&now, url) {
+            Ok(())
+        } else {
+            Err(format!(
+                "the desktop did not keep the proxy setting for {} (mode {}, URL {}); it may be locked by an administrator",
+                super::label(connection),
+                now.flags,
+                now.autoconfig_url.as_deref().unwrap_or("none")
+            ))
+        }
+    }
+
+    pub(super) fn restore(prev: &ConnSettings) -> Result<(), String> {
+        let (flags, url) = restored_flags_and_url(prev);
+        let conn = prev.connection.as_deref();
+        let b = backend_of(prev)?;
+        // A setting whose tools are gone since (a desktop removed, a session switched) can't be
+        // put back, and no app of that desktop runs to read it: done, so it isn't retried forever.
+        let gone = match b {
+            Backend::Gnome => match gnome_probe() {
+                Some(available) => !available,
+                // Can't tell now: keep the snapshot and try again later.
+                None => return Err("could not check GNOME's proxy setting".into()),
+            },
+            Backend::Kde => kwrite().is_none() || kread().is_none(),
+        };
+        if gone {
+            crate::log!("{} can no longer be changed here; nothing to put back", label_of(b));
+            return Ok(());
+        }
+        match b {
+            Backend::Gnome => gnome_write(flags, url.as_deref())?,
+            Backend::Kde => kde_set(flags, url.as_deref())?,
+        }
+        let now = get_from(b, conn)?;
+        let want = match b {
+            Backend::Gnome => desk::gnome_flags(desk::gnome_mode(flags), url.as_deref()),
+            Backend::Kde => desk::kde_flags(desk::kde_type(flags)),
+        };
+        if now.autoconfig_url == url && now.flags & !PROXY_FROM_KDE == want {
+            Ok(())
+        } else {
+            Err(format!("the proxy settings of {} did not go back as they were", label_of(b)))
+        }
+    }
+
+    pub(super) fn restore_url_only(prev: &ConnSettings) -> Result<(), String> {
+        let (_, url) = restored_flags_and_url(prev);
+        let b = backend_of(prev)?;
+        match b {
+            Backend::Gnome => {
+                let g = gsettings().ok_or("gsettings is missing")?;
+                run(&g, &["set", SCHEMA, "autoconfig-url", &desk::gvariant_string(url.as_deref().unwrap_or(""))])?;
+            }
+            Backend::Kde => {
+                kde_write(KDE_SCRIPT, url.as_deref().unwrap_or(""))?;
+                kde_notify();
+            }
+        }
+        let now = get_from(b, prev.connection.as_deref())?;
+        if now.autoconfig_url == url {
+            Ok(())
+        } else {
+            Err(format!("the setup script address of {} did not go back", label_of(b)))
+        }
+    }
+
+    pub(super) fn primary_is_kde() -> bool {
+        primary() == Some(Backend::Kde)
+    }
+
+    pub(super) fn active_vpn() -> Option<String> {
+        let nmcli = which(&["nmcli"])?;
+        let out = run(&nmcli, &["-t", "-f", "NAME,TYPE,DEVICE", "connection", "show", "--active"]).ok()?;
+        desk::active_vpn_in(&out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -454,7 +1014,67 @@ mod tests {
         assert!(!pac_applied(&snap(pac_flags(), Some("http://127.0.0.1:19590/splitwire.pac?v=0")), url));
     }
 
-    #[cfg(not(windows))]
+
+    #[test]
+    fn gvariant_strings() {
+        assert_eq!(desk::parse_gvariant_string("'auto'\n").as_deref(), Some("auto"));
+        assert_eq!(desk::parse_gvariant_string("''").as_deref(), Some(""));
+        assert_eq!(desk::parse_gvariant_string("\"it's\"").as_deref(), Some("it's"));
+        assert_eq!(desk::parse_gvariant_string("'a\\'b\\\\c'").as_deref(), Some("a'b\\c"));
+        assert_eq!(desk::parse_gvariant_string("@s 'x'").as_deref(), Some("x"));
+        assert_eq!(desk::parse_gvariant_string("42"), None);
+        let url = "http://127.0.0.1:19590/splitwire.pac?v=3";
+        assert_eq!(desk::gvariant_string(url), format!("'{url}'"));
+        assert_eq!(desk::parse_gvariant_string(&desk::gvariant_string("a'b\\c")).as_deref(), Some("a'b\\c"));
+    }
+
+    #[test]
+    fn gnome_modes_round_trip() {
+        for (mode, url) in [("none", None), ("manual", None), ("auto", Some("http://corp/wpad.dat")), ("auto", None)] {
+            let f = desk::gnome_flags(mode, url);
+            assert_eq!(desk::gnome_mode(f), mode, "{mode} {url:?}");
+        }
+        let url = "http://127.0.0.1:19590/splitwire.pac?v=1";
+        assert!(pac_applied(&snap(desk::gnome_flags("auto", Some(url)), Some(url)), url));
+        assert!(!pac_applied(&snap(desk::gnome_flags("none", Some(url)), Some(url)), url));
+        // A crash left our URL in "auto": restored as no proxy.
+        let (f, u) = restored_flags_and_url(&snap(desk::gnome_flags("auto", Some(url)), Some(url)));
+        assert_eq!((desk::gnome_mode(f), u), ("none", None));
+        // A corporate PAC in "none" mode keeps its URL and stays off.
+        let (f, u) = restored_flags_and_url(&snap(desk::gnome_flags("none", Some("http://corp/p.pac")), Some("http://corp/p.pac")));
+        assert_eq!((desk::gnome_mode(f), u.as_deref()), ("none", Some("http://corp/p.pac")));
+    }
+
+    #[test]
+    fn kde_types_round_trip() {
+        for t in ["0", "1", "2", "3", "4"] {
+            assert_eq!(desk::kde_type(desk::kde_flags(t)), t);
+        }
+        assert_eq!(desk::kde_type(desk::kde_flags("")), "0", "missing key: no proxy");
+        let url = "http://127.0.0.1:19590/splitwire.pac?v=1";
+        assert!(pac_applied(&snap(desk::kde_flags("2"), Some(url)), url));
+        assert_eq!(desk::kde_type(pac_flags()), "2");
+        // The "read from KDE" marker survives restore's flags and never changes what is written.
+        for t in ["0", "1", "2", "3", "4"] {
+            let tagged = desk::kde_flags(t) | PROXY_FROM_KDE;
+            assert_eq!(desk::kde_type(tagged), t);
+            assert_eq!(desk::gnome_mode(tagged), desk::gnome_mode(desk::kde_flags(t)));
+        }
+        let (f, u) = restored_flags_and_url(&snap(desk::kde_flags("2") | PROXY_FROM_KDE, Some(url)));
+        assert_eq!((f, u), (PROXY_TYPE_DIRECT | PROXY_FROM_KDE, None));
+        assert!(pac_applied(&snap(desk::kde_flags("2") | PROXY_FROM_KDE, Some(url)), url));
+    }
+
+    #[test]
+    fn nmcli_vpn() {
+        let out = "Wired connection 1:802-3-ethernet:enp3s0\nCloudflareWARP:tun:CloudflareWARP\nwg0:wireguard:wg0\n";
+        assert_eq!(desk::active_vpn_in(out).as_deref(), Some("wg0"));
+        assert_eq!(desk::active_vpn_in("Office\\: Berlin:vpn:\nlo:loopback:lo\n").as_deref(), Some("Office: Berlin"));
+        assert_eq!(desk::active_vpn_in("Wi-Fi:802-11-wireless:wlp2s0\nCloudflareWARP:wireguard:CloudflareWARP\n"), None);
+        assert!(desk::is_kde("KDE") && desk::is_kde("ubuntu:KDE") && !desk::is_kde("ubuntu:GNOME") && !desk::is_kde(""));
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
     #[test]
     fn stubs() {
         assert!(connections().is_empty());

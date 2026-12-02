@@ -3,8 +3,11 @@
 //! even on a crash), then resumed. Stopped with TerminateProcess. stdout/stderr are read on
 //! a thread and the last ~20 lines kept, for error messages.
 //!
-//! Not thread-safe; owned by the controller's worker thread. On non-Windows, uses
-//! std::process (so the logic can be exercised with the macOS ciadpi in tests).
+//! Not thread-safe; owned by the controller's worker thread. On Linux the child gets
+//! PR_SET_PDEATHSIG(SIGKILL), so it dies with the app too: that signal follows the *thread*
+//! that spawned it, so `start` must only ever be called from a long-lived thread (the
+//! controller's worker, which lives as long as the app). Elsewhere (macOS tests) plain
+//! std::process.
 //!
 //! Implementation: std::process::Command spawns the child (it quotes the arguments and sets up
 //! the pipe); on Windows with CREATE_SUSPENDED | CREATE_NO_WINDOW, after which the child is put
@@ -100,6 +103,25 @@ impl Engine {
             use std::os::windows::process::CommandExt;
             use windows::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
             cmd.creation_flags(CREATE_SUSPENDED.0 | CREATE_NO_WINDOW.0);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt;
+            let parent = std::process::id() as libc::pid_t;
+            // SAFETY: only async-signal-safe calls (prctl, getppid, _exit) run in the child
+            // between fork and exec.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong, 0, 0, 0) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    // The app died before prctl took effect: don't outlive it.
+                    if libc::getppid() != parent {
+                        libc::_exit(1);
+                    }
+                    Ok(())
+                });
+            }
         }
         let spawned = cmd.spawn();
         // Drops our copies of the pipe's write end, so the reader sees EOF when the child exits.
@@ -217,7 +239,15 @@ impl Engine {
     pub fn kill_orphans(binary: &Path) {
         #[cfg(windows)]
         win::kill_orphans(binary);
-        #[cfg(not(windows))]
+        // /proc/<pid>/exe is the full real path: compare with that, not with the path as given.
+        #[cfg(target_os = "linux")]
+        for pid in orphans_in_proc(std::path::Path::new("/proc"), &std::fs::canonicalize(binary).unwrap_or_else(|_| binary.to_path_buf())) {
+            // SAFETY: plain kill(2) on a PID read from /proc.
+            if unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) } == 0 {
+                crate::log!("killed leftover ciadpi (PID {})", pid);
+            }
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             let pattern = binary.to_string_lossy();
             let (_, out) = crate::run_hidden("/usr/bin/pgrep", &["-f", &pattern]);
@@ -267,6 +297,33 @@ impl Drop for Engine {
     }
 }
 
+/// Other processes running `binary` (Linux; this app's own exe: is another Splitwire running?).
+#[cfg(target_os = "linux")]
+pub fn others_running(binary: &Path) -> bool {
+    let full = std::fs::canonicalize(binary).unwrap_or_else(|_| binary.to_path_buf());
+    !orphans_in_proc(Path::new("/proc"), &full).is_empty()
+}
+
+/// PIDs under `proc` (a /proc) whose executable is `binary`, other than this process. A binary
+/// replaced since (an update) reads as "<path> (deleted)", which counts too.
+#[cfg_attr(not(any(target_os = "linux", all(unix, test))), allow(dead_code))]
+fn orphans_in_proc(proc: &Path, binary: &Path) -> Vec<u32> {
+    let own = std::process::id();
+    let want = binary.to_string_lossy().into_owned();
+    let Ok(entries) = std::fs::read_dir(proc) else { return Vec::new() };
+    entries
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()))
+        .filter(|&pid| pid != own)
+        .filter(|&pid| {
+            std::fs::read_link(proc.join(pid.to_string()).join("exe")).is_ok_and(|exe| {
+                let exe = exe.to_string_lossy();
+                exe == want || exe.strip_suffix(" (deleted)") == Some(want.as_str())
+            })
+        })
+        .collect()
+}
+
 fn read_output(pipe: std::io::PipeReader, recent: Recent) {
     let mut r = BufReader::new(pipe);
     let mut buf = Vec::new();
@@ -309,6 +366,7 @@ const LONG_OPTIONS: &[&str] = &[
     "disorder", "oob", "disoob", "fake", "fake-sni", "ttl", "fake-data", "fake-offset",
     "fake-tls-mod", "oob-data", "mod-http", "tlsrec", "tlsminor", "udp-fake", "def-ttl",
     "wait-send", "await-int", "drop-sack", "protect-path", "ipset", "connect-to", "rst",
+    "comment", "cache-merge", "md5sig",
 ];
 const FORBIDDEN_LONG: &[&str] = &["ip", "port", "daemon", "pidfile"];
 /// Short options that would move or detach the listener.
@@ -629,6 +687,23 @@ mod tests {
         let mut e = Engine::new(PathBuf::from("/nonexistent/ciadpi"));
         let err = e.start("--port=1", 23_001).unwrap_err();
         assert!(err.contains("--port=1 is not allowed"), "{}", err);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn orphans_from_a_fake_proc() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("splitwire-proc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (pid, exe) in [("101", "/opt/sw/ciadpi"), ("102", "/opt/sw/ciadpi (deleted)"), ("103", "/usr/bin/ciadpi"), ("self", "/opt/sw/ciadpi")] {
+            std::fs::create_dir_all(root.join(pid)).unwrap();
+            symlink(exe, root.join(pid).join("exe")).unwrap();
+        }
+        std::fs::create_dir_all(root.join("104")).unwrap(); // no exe link: a kernel thread
+        let mut found = orphans_in_proc(&root, Path::new("/opt/sw/ciadpi"));
+        found.sort();
+        assert_eq!(found, vec![101, 102]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]

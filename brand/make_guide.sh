@@ -2,7 +2,8 @@
 # Renders the picture install guides (1200 px wide, as tall as the page):
 #   brand/guide/start-here-windows.html -> windows/Start here.png        (in the Windows zip)
 #   brand/guide/start-here-mac.html     -> brand/guide/Start here (Mac).png (build.sh copies it into the app)
-# Pass windows or mac to render only one.
+#   brand/guide/start-here-linux.html   -> linux/Start here.png          (in the Linux download)
+# Pass windows, mac or linux to render only those.
 # Needs Google Chrome and python3. Serves the repo over 127.0.0.1 so the guides' font and the
 # hotspot art load. Each page is measured first (it sets data-height on <html> once its font
 # has loaded), then screenshotted at exactly that height.
@@ -43,12 +44,13 @@ EOF
   echo "wrote ${out#"$ROOT"/} (1200x$height, $(wc -c < "$out" | tr -d ' ') bytes)"
 }
 
-for which in "${@:-windows mac}"; do
+for which in "${@:-windows mac linux}"; do
   for w in $which; do
     case $w in
       windows) render start-here-windows.html "$ROOT/windows/Start here.png" ;;
       mac) render start-here-mac.html "$ROOT/brand/guide/Start here (Mac).png" ;;
-      *) echo "usage: $0 [windows] [mac]" >&2; exit 2 ;;
+      linux) render start-here-linux.html "$ROOT/linux/Start here.png" ;;
+      *) echo "usage: $0 [windows] [mac] [linux]" >&2; exit 2 ;;
     esac
   done
 done

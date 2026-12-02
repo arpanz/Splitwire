@@ -1,5 +1,7 @@
 //! Open at Login: HKCU\Software\Microsoft\Windows\CurrentVersion\Run, value "Splitwire" =
-//! "\"<exe>\" --autostart". Stubs on non-Windows (disabled, set returns Err).
+//! "\"<exe>\" --autostart". On Linux, an XDG autostart entry,
+//! `~/.config/autostart/io.github.arpanz.splitwire.desktop`. Stubs elsewhere (disabled, set
+//! returns Err).
 //!
 //! Task Manager's Startup tab can disable a Run entry without removing it (a value under
 //! ...\Explorer\StartupApproved\Run). Such an entry counts as off, and turning the option on
@@ -12,7 +14,11 @@ pub fn is_enabled() -> bool {
     {
         win::is_enabled()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::is_enabled()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         false
     }
@@ -23,10 +29,14 @@ pub fn set(enabled: bool) -> Result<(), String> {
     {
         win::set(enabled)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::set(enabled)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = enabled;
-        Err("Open at Login is only available on Windows".into())
+        Err("Open at Login is only available on Windows and Linux".into())
     }
 }
 
@@ -194,6 +204,136 @@ mod win {
     }
 }
 
+/// The autostart entry's text for `exe`. Exec quotes the path as the Desktop Entry spec says
+/// (inside double quotes, `"`, `` ` ``, `$` and `\` are escaped with a backslash).
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn desktop_entry(exe: &str) -> String {
+    let mut q = String::new();
+    for c in exe.chars() {
+        if matches!(c, '"' | '`' | '$' | '\\') {
+            q.push('\\');
+        }
+        q.push(c);
+    }
+    // In a .desktop file a backslash in a string value is itself escaped once more.
+    let exec = format!("\"{}\" --autostart", q).replace('\\', "\\\\");
+    format!(
+        "[Desktop Entry]\nType=Application\nName=Splitwire\nComment=Cloudflare WARP that connects on networks that block it\nExec={exec}\nIcon=io.github.arpanz.splitwire\nTerminal=false\nX-GNOME-Autostart-enabled=true\nX-GNOME-Autostart-Delay=3\n"
+    )
+}
+
+/// Whether an autostart entry's text runs `exe`: its Exec names it, and it isn't switched off
+/// (Hidden=true, or GNOME's X-GNOME-Autostart-enabled=false).
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn entry_runs(text: &str, exe: &str) -> bool {
+    let mut exec_ok = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(v) = line.strip_prefix("Exec=") {
+            exec_ok = v == desktop_entry(exe).lines().find_map(|l| l.strip_prefix("Exec=")).unwrap_or("");
+        } else if line.eq_ignore_ascii_case("Hidden=true") || line.eq_ignore_ascii_case("X-GNOME-Autostart-enabled=false") {
+            return false;
+        }
+    }
+    exec_ok
+}
+
+/// Linux: the login entry that runs `Splitwire --recover`, which puts back proxy settings a
+/// session left changed. Needed while Splitwire has changed them (`needed`) and Open at Login is
+/// off: a logout can end Splitwire before it puts them back, and with Open at Login on, the
+/// next start does that anyway. Errors are only logged. Does nothing on other systems.
+pub fn set_recovery(needed: bool) {
+    #[cfg(target_os = "linux")]
+    if let Err(e) = linux::set_recovery(needed && !linux::is_enabled()) {
+        crate::log!("{e}");
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = needed;
+}
+
+/// The text of the `--recover` login entry for `exe`.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn recovery_entry(exe: &str) -> String {
+    let exec = desktop_entry(exe).lines().find_map(|l| l.strip_prefix("Exec=")).unwrap_or("").replace(" --autostart", " --recover");
+    format!(
+        "[Desktop Entry]\nType=Application\nName=Splitwire (put back proxy settings)\nComment=Puts back the proxy settings Splitwire changed, if the last session ended before it could\nExec={exec}\nTerminal=false\nNoDisplay=true\nX-GNOME-Autostart-enabled=true\n"
+    )
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::path::PathBuf;
+
+    /// ~/.config/autostart (under SPLITWIRE_TEST_HOME in the self-test).
+    fn autostart_dir() -> Option<PathBuf> {
+        if let Some(t) = crate::settings::test_dir() {
+            return Some(t.join("autostart"));
+        }
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| PathBuf::from(h).join(".config")))?;
+        Some(base.join("autostart"))
+    }
+
+    fn entry_path() -> Option<PathBuf> {
+        Some(autostart_dir()?.join("io.github.arpanz.splitwire.desktop"))
+    }
+
+    fn recovery_path() -> Option<PathBuf> {
+        Some(autostart_dir()?.join("io.github.arpanz.splitwire-recover.desktop"))
+    }
+
+    pub(super) fn set_recovery(on: bool) -> Result<(), String> {
+        let p = recovery_path().ok_or("no home folder")?;
+        if on {
+            let text = super::recovery_entry(&exe()?);
+            if std::fs::read_to_string(&p).is_ok_and(|t| t == text) {
+                return Ok(());
+            }
+            if let Some(dir) = p.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+            }
+            std::fs::write(&p, text).map_err(|e| format!("could not write {}: {e}", p.display()))
+        } else {
+            match std::fs::remove_file(&p) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("could not remove {}: {e}", p.display())),
+                _ => Ok(()),
+            }
+        }
+    }
+
+    fn exe() -> Result<String, String> {
+        // An AppImage runs from a temporary mount: its own path is the one to start.
+        if let Some(a) = std::env::var_os("APPIMAGE").filter(|v| !v.is_empty()) {
+            return Ok(a.to_string_lossy().into_owned());
+        }
+        std::env::current_exe()
+            .map(|p| p.to_string_lossy().into_owned())
+            .map_err(|e| format!("could not find the app's own path: {e}"))
+    }
+
+    pub(super) fn is_enabled() -> bool {
+        let (Some(p), Ok(exe)) = (entry_path(), exe()) else { return false };
+        std::fs::read_to_string(p).is_ok_and(|t| super::entry_runs(&t, &exe))
+    }
+
+    pub(super) fn set(enabled: bool) -> Result<(), String> {
+        let p = entry_path().ok_or("no home folder")?;
+        if enabled {
+            if let Some(dir) = p.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+            }
+            std::fs::write(&p, super::desktop_entry(&exe()?)).map_err(|e| format!("could not write {}: {e}", p.display()))
+        } else {
+            match std::fs::remove_file(&p) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("could not remove {}: {e}", p.display())),
+                _ => Ok(()),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,7 +347,25 @@ mod tests {
         assert!(!same_path("C:\\Other\\Splitwire.exe", "C:\\Apps\\Splitwire.exe"));
     }
 
-    #[cfg(not(windows))]
+    #[test]
+    fn xdg_entry() {
+        let exe = "/home/a b/.local/share/splitwire/Splitwire";
+        let text = desktop_entry(exe);
+        assert!(text.contains("Exec=\"/home/a b/.local/share/splitwire/Splitwire\" --autostart\n"), "{text}");
+        assert!(entry_runs(&text, exe));
+        assert!(!entry_runs(&text, "/opt/other/Splitwire"));
+        assert!(!entry_runs(&format!("{text}Hidden=true\n"), exe));
+        assert!(!entry_runs(&text.replace("enabled=true", "enabled=false"), exe));
+        let odd = desktop_entry("/tmp/$x\\y");
+        assert!(odd.contains("Exec=\"/tmp/\\\\$x\\\\\\\\y\" --autostart"), "{odd}");
+        assert!(entry_runs(&odd, "/tmp/$x\\y"));
+        let rec = recovery_entry(exe);
+        assert!(rec.contains("Exec=\"/home/a b/.local/share/splitwire/Splitwire\" --recover\n"), "{rec}");
+        assert!(rec.contains("NoDisplay=true"));
+        assert!(!entry_runs(&rec, exe), "the recovery entry is not Open at Login");
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
     #[test]
     fn stubs() {
         assert!(!is_enabled());

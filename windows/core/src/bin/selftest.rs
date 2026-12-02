@@ -1,5 +1,7 @@
-//! `splitwire-selftest <path-to-ciadpi.exe>`: end-to-end check of splitwire-core on a real
-//! Windows machine, no UI. CI runs it on windows-latest after `cargo build --release`.
+//! `splitwire-selftest <path-to-ciadpi>`: end-to-end check of splitwire-core on a real
+//! Windows or Linux machine, no UI. CI runs it on windows-latest and on Ubuntu (inside
+//! `dbus-run-session`, so GNOME's settings are real dconf ones) after `cargo build --release`.
+//! On Linux "LAN" is the desktop's own proxy setting (see `proxy.rs`).
 //!
 //! It changes the current user's proxy settings, so it snapshots every connection first and
 //! a guard puts them back however the run ends (success, failed check, or panic).
@@ -19,6 +21,8 @@
 //!   h) crash: a Splitwire killed while on (a child run of this binary, killed with
 //!      TerminateProcess) leaves its PAC set but dead and ciadpi gone; the next start puts
 //!      every connection back and removes owned.json
+//!   i) Linux: the same crash, then `Splitwire --recover` (the login entry a crash or logout
+//!      leaves) puts every connection back and removes owned.json and that entry
 //!
 //! "Put back" means every per-connection option (flags incl. auto-detect, manual proxy
 //! server, bypass list, setup script URL) reads back equal to the snapshot, in the form
@@ -53,9 +57,11 @@ const TEST_URL: &str = "https://example.com/";
 
 type Step = Result<(), String>;
 
+const SUPPORTED: bool = cfg!(any(windows, target_os = "linux"));
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() == 3 && args[1] == CRASH_CHILD && cfg!(windows) {
+    if args.len() == 3 && args[1] == CRASH_CHILD && SUPPORTED {
         // Uses the parent's scratch %APPDATA% / %LOCALAPPDATA% (inherited).
         std::process::exit(crash_child(Path::new(&args[2])));
     }
@@ -63,8 +69,8 @@ fn main() {
         eprintln!("usage: splitwire-selftest <path-to-ciadpi.exe>");
         std::process::exit(2);
     }
-    if !cfg!(windows) {
-        eprintln!("splitwire-selftest changes Windows proxy settings; it only runs on Windows");
+    if !SUPPORTED {
+        eprintln!("splitwire-selftest changes the system proxy settings; it only runs on Windows and Linux");
         std::process::exit(2);
     }
     let ciadpi = PathBuf::from(&args[1]);
@@ -77,7 +83,12 @@ fn main() {
     // Settings, owned.json and the log go to a scratch dir, never the real profile. Set before
     // any splitwire-core call, so nothing has read (or cached) the real paths yet.
     let scratch = std::env::temp_dir().join(format!("splitwire-selftest-{}", std::process::id()));
-    for (var, dir) in [("APPDATA", scratch.join("Roaming")), ("LOCALAPPDATA", scratch.join("Local"))] {
+    let vars = if cfg!(windows) {
+        vec![("APPDATA", scratch.join("Roaming")), ("LOCALAPPDATA", scratch.join("Local"))]
+    } else {
+        vec![("SPLITWIRE_TEST_HOME", scratch.join("home"))]
+    };
+    for (var, dir) in vars {
         if let Err(e) = std::fs::create_dir_all(&dir) {
             eprintln!("cannot create {}: {e}", dir.display());
             std::process::exit(2);
@@ -131,7 +142,10 @@ fn run(ciadpi: &Path, scratch: &Path) -> Step {
     step_f_restore(&snapshots)?;
     // Our ciadpi must be gone first: Controller::start kills ciadpi processes with this path.
     step_g_controller(ciadpi, scratch, &snapshots)?;
-    step_h_crash(ciadpi, &snapshots)
+    step_h_crash(ciadpi, &snapshots)?;
+    #[cfg(target_os = "linux")]
+    step_i_recover_at_login(ciadpi, &snapshots)?;
+    Ok(())
 }
 
 fn steps_c_to_e(engine: &mut Engine, lan_before: &ConnSettings) -> Step {
@@ -234,6 +248,9 @@ fn step_c_pac(socks: u16, lan_before: &ConnSettings) -> Result<PacServer, String
 
     // What .NET Framework apps (WinHTTP's PAC engine) make of the script. Informational: the
     // PAC offers SOCKS first, which WinINet understands and WinHTTP does not.
+    if !cfg!(windows) {
+        return Ok(pac);
+    }
     let (code, out, ms) = powershell(
         "powershell.exe",
         &format!("[System.Net.WebRequest]::GetSystemWebProxy().GetProxy([Uri]'{TEST_URL}').AbsoluteUri"),
@@ -268,10 +285,15 @@ fn step_d_through_ciadpi(socks: u16, pac: &PacServer) -> Step {
 // e) ----------------------------------------------------------------------------------------
 
 fn step_e_fail_open(engine: &mut Engine, socks: u16, pac: &PacServer) -> Step {
-    section("e) fail-open (informational, except the last case)");
-    note("curl.exe ignores the system proxy: it is the direct-network baseline.");
-    note("PowerShell 5.1 Invoke-WebRequest uses the system proxy through .NET Framework (WinHTTP's PAC engine).");
-    note("MSXML2.XMLHTTP uses WinINet, the stack browsers' proxy settings come from.");
+    section("e) fail-open (informational, except the last case on Windows)");
+    if cfg!(windows) {
+        note("curl.exe ignores the system proxy: it is the direct-network baseline.");
+        note("PowerShell 5.1 Invoke-WebRequest uses the system proxy through .NET Framework (WinHTTP's PAC engine).");
+        note("MSXML2.XMLHTTP uses WinINet, the stack browsers' proxy settings come from.");
+    } else {
+        note("curl ignores the system proxy: it is the direct-network baseline.");
+        note("Headless Chrome reads GNOME's proxy settings (XDG_CURRENT_DESKTOP=GNOME), as Chrome on the desktop does.");
+    }
 
     request_scenario("PAC set, ciadpi running");
 
@@ -290,7 +312,14 @@ fn step_e_fail_open(engine: &mut Engine, socks: u16, pac: &PacServer) -> Step {
         ps_ok = request_scenario("PAC URL not answering, retry").1;
     }
     // Nothing of ours is answering now. If the network works but a system-proxy app can't get
-    // out, Splitwire would not fail open: that is a real failure.
+    // out, Splitwire would not fail open: that is a real failure. (On Linux reported only until
+    // headless Chrome's reading of the desktop settings is proven on CI.)
+    if !cfg!(windows) {
+        if curl_ok && !ps_ok {
+            warn("fail-open", "headless Chrome didn't load the page with nothing of ours running (see above)");
+        }
+        return Ok(());
+    }
     check(
         !curl_ok || ps_ok,
         "system-proxy app (.NET/WinHTTP) works with nothing of ours running",
@@ -298,7 +327,50 @@ fn step_e_fail_open(engine: &mut Engine, socks: u16, pac: &PacServer) -> Step {
     )
 }
 
+/// One fail-open case on Linux: a direct curl, and a browser that follows the desktop's proxy
+/// settings. Returns (curl ok, Chrome ok); Chrome missing counts as ok.
+#[cfg(not(windows))]
+fn request_scenario(title: &str) -> (bool, bool) {
+    println!("  -- {title}");
+    let t = Instant::now();
+    let (code, out) = run_hidden(probe::curl(), &["-sS", "-o", "/dev/null", "-w", "HTTP %{http_code}", "--max-time", "15", TEST_URL]);
+    let curl_ok = code == 0;
+    timing("curl (direct)", curl_ok, t.elapsed().as_millis(), out.trim());
+
+    let Some(chrome) = ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"]
+        .iter()
+        .flat_map(|n| ["/usr/bin", "/usr/local/bin", "/snap/bin"].iter().map(move |d| Path::new(d).join(n)))
+        .find(|p| p.is_file())
+    else {
+        info("headless Chrome", "not installed");
+        return (curl_ok, true);
+    };
+    let profile = std::env::temp_dir().join(format!("splitwire-selftest-chrome-{}", std::process::id()));
+    let t = Instant::now();
+    let out = std::process::Command::new("timeout")
+        .arg("40")
+        .arg(&chrome)
+        .args(["--headless=new", "--no-sandbox", "--disable-gpu", "--no-first-run", "--timeout=20000"])
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .args(["--dump-dom", TEST_URL])
+        .env("XDG_CURRENT_DESKTOP", "GNOME")
+        .stdin(Stdio::null())
+        .output();
+    let _ = std::fs::remove_dir_all(&profile);
+    let (ok, detail) = match out {
+        Ok(o) => {
+            let body = String::from_utf8_lossy(&o.stdout);
+            let ok = body.contains("Example Domain");
+            (ok, if ok { "page loaded".to_string() } else { format!("{} bytes, exit {:?}", body.len(), o.status.code()) })
+        }
+        Err(e) => (false, format!("could not run: {e}")),
+    };
+    timing("headless Chrome (desktop proxy settings)", ok, t.elapsed().as_millis(), &detail);
+    (curl_ok, ok)
+}
+
 /// One fail-open case: a direct curl and system-proxy requests. Returns (curl ok, PowerShell 5.1 ok).
+#[cfg(windows)]
 fn request_scenario(title: &str) -> (bool, bool) {
     println!("  -- {title}");
     let t = Instant::now();
@@ -360,7 +432,7 @@ fn step_g_controller(ciadpi: &Path, scratch: &Path, snapshots: &[ConnSettings]) 
     section("g) Controller: on, off, shutdown");
     // Otherwise the controller would read and write the real settings and owned.json.
     let data = settings::data_dir();
-    check(data.starts_with(scratch), "settings::data_dir() follows %APPDATA%", data.display())?;
+    check(data.starts_with(scratch), "settings::data_dir() is in the scratch dir", data.display())?;
 
     // Prints each phase change as it happens.
     let t0 = Instant::now();
@@ -422,6 +494,42 @@ fn all_restored(snapshots: &[ConnSettings], when: &str) -> Step {
 
 fn step_h_crash(ciadpi: &Path, snapshots: &[ConnSettings]) -> Step {
     section("h) crash while on, then the next start");
+    crash(ciadpi)?;
+
+    // The next start, with the bypass left off so the recovery alone is tested.
+    let mut s = settings::Settings::load();
+    info("want_on saved by the child", s.want_on);
+    s.want_on = false;
+    s.save().map_err(|e| format!("could not save the settings: {e}"))?;
+    let ctl = Controller::start(ciadpi.to_path_buf(), Box::new(|_s: &State| {}));
+    let result = (|| {
+        let cleaned = wait_until(Duration::from_secs(15), || settings::load_owned().is_empty());
+        check(cleaned, "next start: owned.json removed", settings::data_dir().display())?;
+        all_restored(snapshots, "after recovery")
+    })();
+    ctl.shutdown();
+    result?;
+    all_restored(snapshots, "after the recovering run quit")
+}
+
+// i) ----------------------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+fn step_i_recover_at_login(ciadpi: &Path, snapshots: &[ConnSettings]) -> Step {
+    section("i) crash while on, then `Splitwire --recover` at the next login");
+    let entry = settings::test_dir().ok_or("SPLITWIRE_TEST_HOME is not set")?.join("autostart/io.github.arpanz.splitwire-recover.desktop");
+    crash(ciadpi)?;
+    let text = std::fs::read_to_string(&entry).unwrap_or_default();
+    check(text.contains(" --recover"), "the crashed run left the --recover login entry", entry.display())?;
+    splitwire_core::controller::recover_at_login();
+    check(settings::load_owned().is_empty(), "--recover: owned.json removed", settings::data_dir().display())?;
+    check(!entry.exists(), "--recover: the login entry removed", entry.display())?;
+    all_restored(snapshots, "after --recover")
+}
+
+/// Runs a child of this binary that turns the bypass on, kills it (as a crash), and checks
+/// what that leaves behind: the snapshot, the PAC set but dead, ciadpi gone.
+fn crash(ciadpi: &Path) -> Step {
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let mut child = std::process::Command::new(exe)
         .arg(CRASH_CHILD)
@@ -443,7 +551,7 @@ fn step_h_crash(ciadpi: &Path, snapshots: &[ConnSettings]) -> Step {
         });
     }
     let ready = rx.recv_timeout(Duration::from_secs(40));
-    // TerminateProcess: no shutdown, no destructors, as in a crash or `taskkill /f`.
+    // TerminateProcess / SIGKILL: no shutdown, no destructors, as in a crash or `kill -9`.
     let _ = child.kill();
     let _ = child.wait();
     let port = ready.map_err(|_| "the crash child did not turn on within 40 s".to_string())?;
@@ -454,23 +562,9 @@ fn step_h_crash(ciadpi: &Path, snapshots: &[ConnSettings]) -> Step {
     let lan = proxy::get(None)?;
     let url = lan.autoconfig_url.clone().filter(|u| proxy::is_ours(Some(u)));
     check(url.is_some(), "LAN still points at the crashed Splitwire's PAC", describe(&lan))?;
-    check(probe::fetch(url.as_deref().unwrap_or_default()).is_empty(), "that PAC URL is dead (Windows goes direct)", url.unwrap_or_default())?;
-    check(wait_until(Duration::from_secs(5), || !engine::port_listening(port)), "ciadpi died with it (kill-on-close job)", port)?;
-
-    // The next start, with the bypass left off so the recovery alone is tested.
-    let mut s = settings::Settings::load();
-    info("want_on saved by the child", s.want_on);
-    s.want_on = false;
-    s.save().map_err(|e| format!("could not save the settings: {e}"))?;
-    let ctl = Controller::start(ciadpi.to_path_buf(), Box::new(|_s: &State| {}));
-    let result = (|| {
-        let cleaned = wait_until(Duration::from_secs(15), || settings::load_owned().is_empty());
-        check(cleaned, "next start: owned.json removed", settings::data_dir().display())?;
-        all_restored(snapshots, "after recovery")
-    })();
-    ctl.shutdown();
-    result?;
-    all_restored(snapshots, "after the recovering run quit")
+    check(probe::fetch(url.as_deref().unwrap_or_default()).is_empty(), "that PAC URL is dead (apps go direct)", url.unwrap_or_default())?;
+    let how = if cfg!(windows) { "kill-on-close job" } else { "PR_SET_PDEATHSIG" };
+    check(wait_until(Duration::from_secs(5), || !engine::port_listening(port)), &format!("ciadpi died with it ({how})"), port)
 }
 
 /// Step h's child: on, prints `READY <port>`, then waits to be killed. Exit 1 if it can't.
@@ -599,6 +693,7 @@ fn describe(s: &ConnSettings) -> String {
         (PROXY_TYPE_PROXY, "PROXY"),
         (PROXY_TYPE_AUTO_PROXY_URL, "AUTO_PROXY_URL"),
         (PROXY_TYPE_AUTO_DETECT, "AUTO_DETECT"),
+        (proxy::PROXY_TYPE_ENV, "ENV"),
     ];
     let names: Vec<&str> = bits.iter().filter(|(bit, _)| s.flags & bit != 0).map(|(_, name)| *name).collect();
     format!(
@@ -614,6 +709,7 @@ fn describe(s: &ConnSettings) -> String {
 
 /// Runs a PowerShell script as -EncodedCommand (so no quoting can go wrong) with a hidden
 /// window. Returns (exit code, trimmed output, ms); exit code -1 if `exe` could not start.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn powershell(exe: &str, script: &str) -> (i32, String, u128) {
     let utf16le: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let encoded = base64(&utf16le);
@@ -623,6 +719,7 @@ fn powershell(exe: &str, script: &str) -> (i32, String, u128) {
     (code, out.trim().replace(['\r', '\n'], " "), t.elapsed().as_millis())
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
