@@ -193,14 +193,11 @@ pub fn restore_url_only(prev: &ConnSettings) -> Result<(), String> {
 /// (None) is KDE's or GNOME's depending on the session, so a snapshot taken in another
 /// session's desktop is of another setting.
 pub fn same_setting(snap: &ConnSettings, connection: &Option<String>) -> bool {
-    if snap.connection != *connection {
-        return false;
-    }
     #[cfg(target_os = "linux")]
-    if connection.is_none() {
+    if snap.connection.is_none() && connection.is_none() {
         return linux::primary_is_kde() == (snap.flags & PROXY_FROM_KDE != 0);
     }
-    true
+    snap.connection == *connection
 }
 
 /// Reads the setting `prev` was taken from, now (for "is it still ours?"). Unlike
