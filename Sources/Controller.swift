@@ -34,6 +34,8 @@ final class Controller {
     private var checkTimer: Timer?
     private var warpTimer: Timer?
     private var warpBackgroundTimer: Timer?
+    private var updateTimer: Timer?
+    private var updateRunning = false
     private var warpRefreshing = false
     /// Bumped when a WARP job starts and ends, so a status read from before that doesn't
     /// clear what the job reported.
@@ -64,7 +66,12 @@ final class Controller {
         model.onlyRouted = settings.onlyRouted
         model.needsHotspot = settings.needsHotspot
         model.needsHotspotFailures = settings.needsHotspotFailures
+        model.updateChecks = settings.updateChecks
         refreshLogin()
+        publishUpdate()
+        checkForUpdate()
+        // Looks every 10 minutes whether a check is due (`Updates.every`, `Updates.retry`).
+        updateTimer = Timer.scheduledTimer(withTimeInterval: 10 * 60, repeats: true) { [weak self] _ in self?.checkForUpdate() }
 
         work.async { self.recoverFromCrash() }
         if settings.wantOn { setWanted(true) }
@@ -970,6 +977,59 @@ final class Controller {
     // MARK: Misc (main)
 
     func showLog() { NSWorkspace.shared.open(Log.url) }
+
+    // MARK: Updates (main)
+
+    /// Asks GitHub for the newest release, once a day (an hour after a try that got no answer).
+    /// `force`: now, however recent the last one (the user just turned the checks on). Nothing
+    /// while "Check for updates" is off.
+    func checkForUpdate(force: Bool = false) {
+        let now = Date()
+        // A time in the future (the clock was wrong then) doesn't count as recent.
+        func recent(_ at: Date?, _ within: TimeInterval) -> Bool {
+            guard let at else { return false }
+            let ago = now.timeIntervalSince(at)
+            return ago >= 0 && ago < within
+        }
+        let isRecent = recent(settings.updateCheckedAt, Updates.every) || recent(settings.updateTriedAt, Updates.retry)
+        guard settings.updateChecks, !updateRunning, force || !isRecent else { return }
+        updateRunning = true
+        settings.updateTriedAt = now
+        Updates.fetchLatest { [weak self] latest in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.updateRunning = false
+                guard let latest else { return }
+                Log.write("update check: latest \(latest), this is \(Updates.installed)")
+                self.settings.updateCheckedAt = now
+                self.settings.latestVersion = latest
+                self.publishUpdate()
+            }
+        }
+    }
+
+    func setUpdateChecks(_ on: Bool) {
+        settings.updateChecks = on
+        model.updateChecks = on
+        publishUpdate()
+        if on { checkForUpdate(force: true) }
+    }
+
+    /// The banner's close button: hidden until a newer release than that one.
+    func dismissUpdate() {
+        settings.dismissedVersion = settings.latestVersion
+        publishUpdate()
+    }
+
+    /// Shows the newest release GitHub reported if it's newer than this build, its banner
+    /// wasn't closed, and the checks are on.
+    private func publishUpdate() {
+        let v = settings.latestVersion
+        let show = settings.updateChecks && v != nil && v != settings.dismissedVersion
+            && Updates.isNewer(v!, than: Updates.installed)
+        let update = show ? AppUpdate(version: v!) : nil
+        if model.update != update { model.update = update }
+    }
     func quit() { NSApp.terminate(nil) }
 }
 

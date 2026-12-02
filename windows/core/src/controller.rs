@@ -36,6 +36,7 @@ use crate::pac::{self, PacServer};
 use crate::probe::{self, SiteResult};
 use crate::proxy::{self, ConnSettings, PROXY_TYPE_AUTO_PROXY_URL, PROXY_TYPE_DIRECT};
 use crate::settings::{self, Settings, DEFAULT_FLAGS, PAC_PORT, SOCKS_PORT};
+use crate::update::{self, AppUpdate};
 use crate::warp::{KeyStep, SearchEnd};
 use crate::{autostart, warp};
 
@@ -261,6 +262,12 @@ pub struct State {
     pub login_enabled: bool,
     pub login_message: Option<String>,
     pub log_path: String,
+    /// "Check for updates" is on.
+    pub update_checks: bool,
+    /// A newer Splitwire is on GitHub (and its banner wasn't closed).
+    pub update: Option<AppUpdate>,
+    /// This build's version ("0.3.0").
+    pub version: String,
 }
 
 /// What the UI can ask for.
@@ -293,6 +300,10 @@ pub enum Command {
     /// OK on a notice ("Done. WARP is set up.", "WARP is on").
     DismissNotice,
     SetLogin(bool),
+    /// "Check for updates" on or off. On asks GitHub at once.
+    SetUpdateChecks(bool),
+    /// The update banner's close button: hidden until a newer release than that one.
+    DismissUpdate,
     /// The panel opened/closed: WARP status is polled every 2 s while it is open.
     PanelVisible(bool),
 }
@@ -303,6 +314,8 @@ pub enum Command {
 const CHECK_EVERY_TICKS: u64 = 180; // 90 s of 500 ms ticks
 const WARP_POLL_TICKS: u64 = 4; // 2 s, while the panel is open
 const WARP_IDLE_POLL_TICKS: u64 = 20; // 10 s otherwise, so the tray stays right
+/// How often the timer looks whether an update check is due (`update::EVERY_S`, `RETRY_S`).
+const UPDATE_POLL_TICKS: u64 = 1200; // 10 min
 const TICK: Duration = Duration::from_millis(500);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Automatic searches after the one-time hotspot setup (see `Model::resume_left`).
@@ -360,6 +373,14 @@ fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
     } else {
         "unknown panic".to_string()
     }
+}
+
+/// The release the panel offers: the newest one GitHub reported, if it's newer than this build,
+/// its banner wasn't closed, and "Check for updates" is on.
+fn update_to_show(s: &Settings) -> Option<AppUpdate> {
+    let v = s.latest_version.as_deref()?;
+    let show = s.update_checks && s.dismissed_version.as_deref() != Some(v) && update::is_newer(v, update::VERSION);
+    show.then(|| AppUpdate::new(v))
 }
 
 fn now_secs() -> Option<u64> {
@@ -611,6 +632,10 @@ struct Shared {
     warp_stop: AtomicBool,
     /// Serialises Open at Login changes.
     login_lock: Mutex<()>,
+    /// An update check is running.
+    update_running: AtomicBool,
+    /// Taken for the whole of `publish_update` (never inside `model` or `settings`).
+    update_publish: Mutex<()>,
 }
 
 impl Shared {
@@ -1436,7 +1461,61 @@ impl Shared {
             if idle_poll || (ticks.is_multiple_of(WARP_POLL_TICKS) && self.panel_visible.load(Ordering::SeqCst)) {
                 self.refresh_warp(false);
             }
+            if ticks.is_multiple_of(UPDATE_POLL_TICKS) {
+                self.check_for_update(false);
+            }
         }
+    }
+
+    /// Asks GitHub for the newest release on its own thread, once a day (an hour after a try
+    /// that didn't get an answer). `force`: now, however recent the last one (the user just
+    /// turned the checks on). Off while "Check for updates" is off.
+    fn check_for_update(self: &Arc<Self>, force: bool) {
+        let now = now_secs().unwrap_or(0);
+        {
+            let s = lock(&self.settings);
+            let recent = update::recent(now, s.update_checked_at, update::EVERY_S)
+                || update::recent(now, s.update_tried_at, update::RETRY_S);
+            if !s.update_checks || (recent && !force) {
+                return;
+            }
+        }
+        if self.update_running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let sh = self.clone();
+        let spawned = std::thread::Builder::new().name("splitwire-update".into()).spawn(move || {
+            lock(&sh.settings).update_tried_at = now;
+            let latest = update::fetch_latest();
+            if let Some(v) = &latest {
+                crate::log!("update check: latest {v}, this is {}", update::VERSION);
+                let mut s = lock(&sh.settings);
+                s.update_checked_at = now;
+                s.latest_version = Some(v.clone());
+            }
+            sh.enqueue(Job::PersistSettings);
+            sh.publish_update();
+            sh.update_running.store(false, Ordering::SeqCst);
+        });
+        if spawned.is_err() {
+            self.update_running.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Shows the newest release GitHub reported if it's newer than this build, the banner
+    /// wasn't closed for it, and the checks are on.
+    fn publish_update(&self) {
+        // Held from the settings read to the model write: a check's thread and a click
+        // (close, the switch) can both publish, and the older read must not land last.
+        let _order = lock(&self.update_publish);
+        let (on, update) = {
+            let s = lock(&self.settings);
+            (s.update_checks, update_to_show(&s))
+        };
+        self.update(|m| {
+            m.state.update_checks = on;
+            m.state.update = update;
+        });
     }
 }
 
@@ -2122,6 +2201,9 @@ impl Controller {
             login_enabled: false,
             login_message: None,
             log_path: crate::log::path().display().to_string(),
+            update_checks: settings.update_checks,
+            update: update_to_show(&settings),
+            version: update::VERSION.to_string(),
         };
         let want_on = settings.want_on;
         let (tx, rx) = mpsc::channel();
@@ -2153,6 +2235,8 @@ impl Controller {
             panel_visible: AtomicBool::new(false),
             warp_stop: AtomicBool::new(false),
             login_lock: Mutex::new(()),
+            update_running: AtomicBool::new(false),
+            update_publish: Mutex::new(()),
         });
 
         let worker = Worker { sh: sh.clone(), engine: Engine::new(ciadpi), owned: Vec::new() };
@@ -2175,6 +2259,7 @@ impl Controller {
         sh.refresh_login();
         sh.refresh_warp(true);
         sh.recheck_hotspot();
+        sh.check_for_update(false);
         sh.notify();
 
         Controller { sh, worker: Mutex::new(handle), shutdown_done: Mutex::new(false) }
@@ -2239,6 +2324,22 @@ impl Controller {
             Command::OpenInstaller => sh.open_installer(),
             Command::DismissNotice => sh.update(|m| m.state.warp.notice = None),
             Command::SetLogin(on) => sh.set_login(on),
+            Command::SetUpdateChecks(on) => {
+                lock(&sh.settings).update_checks = on;
+                sh.enqueue(Job::PersistSettings);
+                sh.publish_update();
+                if on {
+                    sh.check_for_update(true);
+                }
+            }
+            Command::DismissUpdate => {
+                {
+                    let mut s = lock(&sh.settings);
+                    s.dismissed_version = s.latest_version.clone();
+                }
+                sh.enqueue(Job::PersistSettings);
+                sh.publish_update();
+            }
             Command::PanelVisible(visible) => {
                 sh.panel_visible.store(visible, Ordering::SeqCst);
                 sh.refresh_login();
@@ -2322,6 +2423,22 @@ mod tests {
         assert_eq!(conn_name(&Some("Work VPN".into())), "Work VPN");
     }
 
+    #[test]
+    fn update_banner_rules() {
+        let mut s = Settings::default();
+        assert_eq!(update_to_show(&s), None);
+        s.latest_version = Some(update::VERSION.into());
+        assert_eq!(update_to_show(&s), None, "not for the version running");
+        s.latest_version = Some("999.0.0".into());
+        assert_eq!(update_to_show(&s).map(|u| u.version), Some("999.0.0".into()));
+        s.dismissed_version = Some("999.0.0".into());
+        assert_eq!(update_to_show(&s), None, "closed for that release");
+        s.latest_version = Some("999.1.0".into());
+        assert!(update_to_show(&s).is_some(), "back for a newer one");
+        s.update_checks = false;
+        assert_eq!(update_to_show(&s), None, "not while the checks are off");
+    }
+
     fn test_state() -> State {
         State {
             phase: Phase::Off,
@@ -2353,6 +2470,9 @@ mod tests {
             login_enabled: false,
             login_message: None,
             log_path: String::new(),
+            update_checks: true,
+            update: None,
+            version: String::new(),
         }
     }
 

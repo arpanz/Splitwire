@@ -433,6 +433,9 @@ html.kbd .link:focus-visible { outline: 2px solid var(--text); outline-offset: 1
 /* ---------- Footer ---------- */
 
 .foot { display: flex; align-items: center; gap: 2px; padding: 0 0 2px; }
+.cmd { display: flex; align-items: flex-start; gap: 8px; margin-top: 6px; padding: 7px 9px; border-radius: 8px; background: var(--raised); }
+.cmd code { flex: 1; min-width: 0; font: 12px/16px var(--mono); word-break: break-all; user-select: all; -webkit-user-select: all; }
+.cmd .copy { flex: none; font-size: 12px; line-height: 16px; }
 .foot .spacer { flex: 1; }
 .foot-btn {
   display: inline-flex;
@@ -458,3 +461,22 @@ html.kbd .link:focus-visible { outline: 2px solid var(--text); outline-offset: 1
   .orb.on .orb-glow, .orb.busy .orb-arc, .dot.pending { animation: none !important; }
   .bar.moving > span { animation: none !important; transform: none; }
 }
+
+/* ---------- Update ---------- */
+
+.update[hidden] { display: none; }
+.update { padding: 12px 12px 10px; }
+.update-head { display: flex; align-items: center; gap: 10px; }
+.update-badge {
+  flex: none; display: grid; place-items: center; width: 26px; height: 26px; border-radius: 50%;
+  color: var(--green); position: relative; isolation: isolate;
+}
+.update-badge::before { content: ""; position: absolute; inset: 0; border-radius: inherit; background: currentColor; opacity: var(--tint); z-index: -1; }
+.update-badge svg.i { width: 14px; height: 14px; }
+.update-title { flex: 1; min-width: 0; font-family: var(--font-display); font-size: 14px; line-height: 18px; font-weight: 700; color: var(--text); }
+.update-close { width: 26px; height: 26px; margin: -4px -4px -4px 0; background: transparent; color: var(--text-2); }
+.update-close svg.i { width: 14px; height: 14px; }
+.update-text { margin: 8px 0 0; font-size: 12.5px; line-height: 17px; color: var(--text-2); }
+.update-actions { display: flex; margin-top: 8px; }
+.update-actions .link { display: inline-flex; align-items: center; gap: 3px; font-size: 12px; }
+.update-actions .link svg.i { width: 12px; height: 12px; }

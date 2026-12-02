@@ -26,7 +26,7 @@ pub const STATES: &[&str] = &[
     "setup-done", "setup-done-on", "setup-done-waiting", "setup-done-off", "after-hotspot", "after-hotspot-connecting",
     "no-address", "no-address-3", "reconnect-failed", "keeps-other", "disconnect-failed",
     "warp-partly", "warp-own", "stopping", "turning-off", "failed", "failed-av", "vpn", "vpn-warpfail", "many-sites",
-    "flags-error",
+    "flags-error", "update",
 ];
 
 const ENDPOINT: &str = "188.114.97.1:854";
@@ -135,6 +135,9 @@ fn base() -> State {
         login_enabled: true,
         login_message: None,
         log_path: std::env::temp_dir().join("Splitwire-demo.log").display().to_string(),
+        update_checks: true,
+        update: None,
+        version: splitwire_core::update::VERSION.into(),
     }
 }
 
@@ -280,6 +283,10 @@ fn sample(name: &str) -> State {
             s.results = all_open();
             s.last_check = Some(now() - 5);
         }
+        "update" => {
+            warp_on(&mut s);
+            s.update = Some(splitwire_core::update::AppUpdate::new("0.4.0"));
+        }
         "many-sites" => {
             on(&mut s);
             s.last_check = Some(now());
@@ -389,6 +396,11 @@ impl Demo {
                 });
             }
             Command::DismissNotice => self.update(|s| s.warp.notice = None),
+            Command::DismissUpdate => self.update(|s| s.update = None),
+            Command::SetUpdateChecks(on) => self.update(|s| {
+                s.update_checks = on;
+                if !on { s.update = None; }
+            }),
             Command::OpenInstaller => {}
             Command::GetWarp => {
                 if self.state().warp.installed || self.state().warp.get != GetWarp::Idle { return; }

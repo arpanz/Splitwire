@@ -76,6 +76,8 @@ const ICON = {
   help: svg(`<circle cx="12" cy="12" r="9"/><path d="M9.6 9.4a2.5 2.5 0 0 1 4.9.6c0 1.7-2.5 2.2-2.5 3.6"/><circle cx="12" cy="16.9" r=".6" fill="currentColor"/>`),
   chevron: svg(`<path d="M6.5 9.5l5.5 5.5 5.5-5.5"/>`, "i", 'stroke-width="2"'),
   arrowUpRight: svg(`<path d="M8 16L16 8M9.5 8H16v6.5"/>`, "i", 'stroke-width="2"'),
+  download: svg(`<path d="M12 4.5v10m0 0l-4.2-4.2M12 14.5l4.2-4.2M5 19.5h14"/>`, "i", 'stroke-width="2"'),
+  close: svg(`<path d="M7 7l10 10M17 7L7 17"/>`, "i", 'stroke-width="2"'),
 
   cloud: svg(`<path d="${CLOUD}"/>`),
   cloudCheck: svg(`<path d="${CLOUD}" fill="currentColor"/><path d="M9.3 14.1l1.9 1.9 3.6-3.8" stroke="var(--card)" stroke-width="1.9"/>`),

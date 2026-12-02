@@ -473,6 +473,8 @@ enum UiCommand {
     OpenInstaller,
     DismissNotice,
     SetLogin(bool),
+    SetUpdateChecks(bool),
+    DismissUpdate,
 }
 
 impl From<UiCommand> for Command {
@@ -492,6 +494,8 @@ impl From<UiCommand> for Command {
             UiCommand::OpenInstaller => Command::OpenInstaller,
             UiCommand::DismissNotice => Command::DismissNotice,
             UiCommand::SetLogin(b) => Command::SetLogin(b),
+            UiCommand::SetUpdateChecks(b) => Command::SetUpdateChecks(b),
+            UiCommand::DismissUpdate => Command::DismissUpdate,
         }
     }
 }
@@ -544,6 +548,17 @@ fn help(shell: &Shell) {
         splitwire_core::log!("{} is missing; opening its folder", png.display());
         open_path(&dir.to_string_lossy());
     }
+}
+
+/// The update banner's link: the new release's page on GitHub (from the state, not the page).
+#[tauri::command]
+fn open_release(shell: tauri::State<'_, Shell>) {
+    let Some(url) = shell.backend.get().and_then(|b| b.state().update).map(|u| u.url) else { return };
+    if shell.opts.is_demo() {
+        eprintln!("demo: would open {url}");
+        return;
+    }
+    open_path(&url);
 }
 
 /// "Open WARP": the Cloudflare WARP app.
@@ -693,7 +708,7 @@ fn main() {
     let app = builder
         .manage(shell)
         .invoke_handler(tauri::generate_handler![
-            get_state, send, open_settings, show_log, get_warp, open_help, open_warp_app, quit, hide_panel, resize_panel,
+            get_state, send, open_settings, show_log, get_warp, open_help, open_release, open_warp_app, quit, hide_panel, resize_panel,
             window_ready, snap
         ])
         .setup(move |app| {

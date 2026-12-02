@@ -416,6 +416,53 @@ struct FooterButton: View {
     }
 }
 
+/// "Splitwire 0.4.0 is out": how to update (the install command again, in Terminal), what's
+/// new, and a close button that hides it until the next release.
+struct UpdateCard: View {
+    let update: AppUpdate
+    let dismiss: () -> Void
+    let openRelease: () -> Void
+    @State private var copied = false
+
+    var body: some View {
+        Card(padding: 12) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    Image(systemName: "arrow.down")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(Palette.good)
+                        .frame(width: 24, height: 24)
+                        .background(Circle().fill(Palette.good.opacity(0.15)))
+                    Text("Splitwire \(update.version) is out")
+                        .font(.system(size: 13, weight: .bold)).foregroundStyle(Palette.ink)
+                    Spacer(minLength: 0)
+                    Button(action: dismiss) {
+                        Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundStyle(Palette.sub)
+                            .frame(width: 22, height: 22).contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Hide until the next version")
+                }
+                Text("To update, run the install command again in Terminal.")
+                    .font(.system(size: 12)).foregroundStyle(Palette.sub)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) {
+                    Button(copied ? "Copied" : "Copy command") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(Updates.installCommand, forType: .string)
+                        copied = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
+                    }
+                    .buttonStyle(Pill())
+                    .help(Updates.installCommand)
+                    Button("What's new", action: openRelease).buttonStyle(Pill(primary: false))
+                        .help("Opens the release on GitHub")
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Popover
 
 struct PopoverView: View {
@@ -471,6 +518,10 @@ struct PopoverView: View {
     private var content: some View {
         VStack(alignment: .leading, spacing: 10) {
             header
+            if let u = m.update {
+                UpdateCard(update: u, dismiss: m.dismissUpdate, openRelease: m.openRelease)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
             hero
             bypass
             sites
@@ -485,6 +536,7 @@ struct PopoverView: View {
         .animation(.smooth, value: m.warpProblem)
         .animation(.smooth, value: m.warpNotice)
         .animation(.smooth, value: m.needsHotspot)
+        .animation(.smooth, value: m.update)
         .animation(.smooth, value: m.results.map(\.host))
         .background {
             // ⌘T: WARP, ⌘B: the bypass.
@@ -771,7 +823,7 @@ enum SettingsPane: Int, CaseIterable {
     case general, sites, routed
     var title: String { ["General", "Test Sites", "Sites for the bypass"][rawValue] }
     var symbol: String { ["gearshape", "checklist", "list.bullet.indent"][rawValue] }
-    var size: NSSize { NSSize(width: 540, height: self == .general ? 440 : 430) }
+    var size: NSSize { NSSize(width: 540, height: self == .general ? 500 : 430) }
 
     @ViewBuilder func view(_ m: AppModel) -> some View {
         Group {
@@ -814,6 +866,9 @@ struct GeneralPane: View {
                     Text("Splitwire opens when you log in. If the bypass was on when you quit, it turns back on. WARP keeps its own on/off state.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
+                Toggle("Check for updates", isOn: Binding(get: { m.updateChecks }, set: { m.setUpdateChecks($0) }))
+                Text("This is version \(Updates.installed). Once a day, asks GitHub for the newest release. Nothing about you is sent, but GitHub sees your IP address.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
 
             Section {

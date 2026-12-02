@@ -35,6 +35,12 @@ let shownFlags = null;      // the backend value the text box was last loaded fr
 let dismissedError = null;  // an error hidden by editing (macOS clears it on edit)
 
 function renderGeneral(s) {
+  const upd = $("update-checks");
+  upd.setAttribute("aria-checked", String(s.update_checks));
+  $("update-state").textContent = s.update_checks ? "On" : "Off";
+  $("update-caption").textContent = `This is version ${s.version}. Once a day, asks GitHub for the newest release. ` +
+    "Nothing about you is sent, but GitHub sees your IP address.";
+
   const login = $("login");
   login.setAttribute("aria-checked", String(s.login_enabled));
   $("login-state").textContent = s.login_enabled ? "On" : "Off";
@@ -90,6 +96,7 @@ $("flags-apply").addEventListener("click", () => {
   if (!$("flags-apply").disabled) send("save_flags", flags.value);
 });
 $("login").addEventListener("click", () => send("set_login", !(S && S.login_enabled)));
+$("update-checks").addEventListener("click", () => send("set_update_checks", !(S && S.update_checks)));
 for (const r of document.querySelectorAll('input[name="route"]')) {
   r.addEventListener("change", () => { if (r.checked) send("set_only_routed", r.value === "only"); });
 }

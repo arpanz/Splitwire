@@ -460,6 +460,30 @@ function moreFor(m) {
   return d;
 }
 
+/** A command to type in a terminal: selectable in one go, with a Copy button. */
+function commandBlock(cmd) {
+  const box = node("div", "cmd");
+  const code = node("code", null, cmd);
+  const copy = node("button", "link copy", "Copy");
+  copy.type = "button";
+  copy.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const done = () => { copy.textContent = "Copied"; setTimeout(() => { copy.textContent = "Copy"; }, 1500); };
+    const fallback = () => {
+      const r = document.createRange();
+      r.selectNodeContents(code);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(r);
+      if (document.execCommand("copy")) done();
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(cmd).then(done, fallback);
+    else fallback();
+  });
+  box.append(code, copy);
+  return box;
+}
+
 /**
  * Builds a card body with DOM nodes (text is never parsed as HTML): note, picture, numbered
  * steps, buttons, expander. Returns the element the live block goes in, if any.
@@ -637,8 +661,43 @@ function renderVia() {
   el.title = S.last_check ? "Last checked " + new Date(S.last_check * 1000).toLocaleTimeString() : "";
 }
 
+/**
+ * "Splitwire 0.4.0 is out": how to update (the install command again), what's new, and a
+ * close button that hides it until the next release.
+ */
+function renderUpdate(s) {
+  const box = $("update");
+  const u = s.update;
+  const key = u ? JSON.stringify(u) : "";
+  if (box.dataset.key === key) return;
+  box.dataset.key = key;
+  box.hidden = !u;
+  box.replaceChildren();
+  if (!u) return;
+  const head = node("div", "update-head");
+  const badge = node("span", "update-badge");
+  badge.innerHTML = ICON.download;
+  const close = node("button", "icon-btn update-close");
+  close.dataset.action = "dismiss-update";
+  close.title = "Hide until the next version";
+  close.setAttribute("aria-label", close.title);
+  close.innerHTML = ICON.close;
+  head.append(badge, node("div", "update-title", `Splitwire ${u.version} is out`), close);
+  box.append(head);
+  const where = CFG.platform === "linux" ? "a terminal" : "PowerShell";
+  box.append(node("p", "update-text", `To update, run the install command again in ${where}:`), commandBlock(u.command));
+  const row = node("div", "update-actions");
+  const link = node("button", "link", "What's new");
+  link.dataset.action = "open-release";
+  link.title = "Opens the release on GitHub";
+  link.insertAdjacentHTML("beforeend", ICON.arrowUpRight);
+  row.append(link);
+  box.append(row);
+}
+
 function render(s) {
   S = s;
+  renderUpdate(s);
   renderHero(s);
   renderBypass(s);
   renderSites(s);
@@ -709,6 +768,8 @@ const ACTIONS = {
   "get-warp": () => invoke("get_warp"),
   "open-warp": () => invoke("open_warp_app").catch(console.error),
   help: () => invoke("open_help").catch(console.error),
+  "dismiss-update": () => send("dismiss_update"),
+  "open-release": () => invoke("open_release").catch(console.error),
   settings: () => invoke("open_settings"),
   log: () => invoke("show_log"),
   quit: () => invoke("quit"),

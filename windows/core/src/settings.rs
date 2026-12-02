@@ -67,6 +67,15 @@ pub struct Settings {
     pub needs_hotspot_failures: u32,
     /// WARP's Device ID when `needs_hotspot` was set: a new registration clears the flag.
     pub hotspot_device: Option<String>,
+    /// "Check for updates": once a day, ask GitHub for the newest release (see `update`).
+    pub update_checks: bool,
+    /// Unix seconds of the last check that reached GitHub, and of the last try.
+    pub update_checked_at: u64,
+    pub update_tried_at: u64,
+    /// The newest release GitHub reported ("0.4.0"), kept between checks.
+    pub latest_version: Option<String>,
+    /// The release whose banner the user closed.
+    pub dismissed_version: Option<String>,
 }
 
 impl Default for Settings {
@@ -80,6 +89,11 @@ impl Default for Settings {
             needs_hotspot: false,
             needs_hotspot_failures: 0,
             hotspot_device: None,
+            update_checks: true,
+            update_checked_at: 0,
+            update_tried_at: 0,
+            latest_version: None,
+            dismissed_version: None,
         }
     }
 }

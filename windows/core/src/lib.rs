@@ -21,6 +21,7 @@ pub mod pac;
 pub mod probe;
 pub mod proxy;
 pub mod settings;
+pub mod update;
 pub mod warp;
 
 /// Opens a file (or an http(s) URL) with its default app.

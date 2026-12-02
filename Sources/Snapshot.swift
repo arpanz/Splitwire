@@ -24,6 +24,8 @@ enum Snapshot {
             ("warp-only", true, false, { m in m.phase = .off; m.warpLoaded = true; m.warpStatus = "Connected"; m.warpMode = "Warp"
                 m.warpEndpoint = "188.114.97.1:854"; m.results = passing; m.lastCheck = Date(); m.lastCheckPath = .warp }),
             ("off", false, false, { m in warpOff(m); m.warpEndpoint = "188.114.97.1:854" }),                                  // W10
+            ("update", false, false, { m in m.phase = .off; m.warpLoaded = true; m.warpStatus = "Connected"; m.warpMode = "Warp"
+                m.update = AppUpdate(version: "0.4.0") }),
             ("checking", false, false, { m in m.phase = .off }),                                                               // W06
             ("not-responding", false, false, { m in m.phase = .off; m.warpLoaded = true }),                                     // W07
             ("no-warp", true, false, { m in m.phase = .on; m.activePort = 1080; m.results = mixed; m.lastCheck = Date(); m.warpInstalled = false }), // W01

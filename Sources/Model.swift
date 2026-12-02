@@ -78,6 +78,30 @@ final class Settings {
         get { d.string(forKey: "warpNeedsHotspotDevice") }
         set { if let newValue { d.set(newValue, forKey: "warpNeedsHotspotDevice") } else { d.removeObject(forKey: "warpNeedsHotspotDevice") } }
     }
+    /// "Check for updates": once a day, ask GitHub for the newest release (see `Updates`).
+    var updateChecks: Bool {
+        get { d.object(forKey: "updateChecks") as? Bool ?? true }
+        set { d.set(newValue, forKey: "updateChecks") }
+    }
+    /// When the last check reached GitHub, and when the last one was tried.
+    var updateCheckedAt: Date? {
+        get { d.object(forKey: "updateCheckedAt") as? Date }
+        set { d.set(newValue, forKey: "updateCheckedAt") }
+    }
+    var updateTriedAt: Date? {
+        get { d.object(forKey: "updateTriedAt") as? Date }
+        set { d.set(newValue, forKey: "updateTriedAt") }
+    }
+    /// The newest release GitHub reported ("0.4.0"), kept between checks.
+    var latestVersion: String? {
+        get { d.string(forKey: "latestVersion") }
+        set { d.set(newValue, forKey: "latestVersion") }
+    }
+    /// The release whose banner the user closed.
+    var dismissedVersion: String? {
+        get { d.string(forKey: "dismissedVersion") }
+        set { d.set(newValue, forKey: "dismissedVersion") }
+    }
     /// Services whose auto-proxy setting we changed, with what they were before.
     /// Written *before* touching any setting so a crash can always be undone.
     var owned: [String: AutoProxyState] {
@@ -318,6 +342,10 @@ final class AppModel: ObservableObject {
     @Published var loginNote: LoginNote?
     @Published var validatingFlags = false
     @Published var flagsError: String?
+    /// "Check for updates" is on (mirrors `Settings.updateChecks`).
+    @Published var updateChecks = true
+    /// A newer Splitwire is on GitHub (and its banner wasn't closed).
+    @Published var update: AppUpdate?
 
     weak var controller: Controller?
 
@@ -377,6 +405,9 @@ final class AppModel: ObservableObject {
     func saveRouted(_ text: String) { controller?.saveRouted(text) }
     func setOnlyRouted(_ on: Bool) { controller?.setOnlyRouted(on) }
     func setLogin(_ on: Bool) { controller?.setLogin(on) }
+    func setUpdateChecks(_ on: Bool) { controller?.setUpdateChecks(on) }
+    func dismissUpdate() { controller?.dismissUpdate() }
+    func openRelease() { if let u = update { NSWorkspace.shared.open(u.url) } }
     func openSettings() { controller?.openSettings?() }
     func showLog() { controller?.showLog() }
     func quit() { controller?.quit() }

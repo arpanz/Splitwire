@@ -799,8 +799,9 @@ Items*. After rebuilding, check the tick again: the new build has a new signatur
 - The only network requests Splitwire makes itself are the HTTPS health checks to your test sites
   (every 90 s, through the bypass or WARP, never directly), `warp-cli` calls for WARP, and the
   download of Cloudflare's WARP installer when you click **Get Cloudflare WARP** (or say yes in the
-  installer script). On Android it also registers a device with Cloudflare's client API, and asks
-  GitHub once a day for the newest release (Settings → **Check for updates** turns that off).
+  installer script). It also asks GitHub once a day for the newest release, and only says when one
+  is out (it never downloads or installs it). Settings → **Check for updates** turns that off. On
+  Android it also registers a device with Cloudflare's client API.
 - It changes one system setting, the auto-proxy URL of your hardware network services, and puts
   it back.
 - **WARP** sends your traffic through Cloudflare, under
