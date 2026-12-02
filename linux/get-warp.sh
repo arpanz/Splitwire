@@ -158,20 +158,46 @@ if [ -n "$pm" ]; then
   # The repository file's baseurl ends in $releasever (rpm/43, rpm/9...): Cloudflare builds only
   # some Fedora and RHEL releases. Without this check, a release it skips would get a
   # repository that breaks dnf.
+  fedora=$(rpm -E '%{?fedora}' 2>/dev/null)
   rel=$(rpm -E '%{?fedora}%{?rhel}' 2>/dev/null)
   case $rel in
     ''|*[!0-9]*) say "Couldn't tell which release of Linux this is." >&2; exit 11 ;;
   esac
-  base=$(sed -n 's/^baseurl=//p' "$tmp/repo" | head -n 1 | sed "s/\$releasever/$rel/")
-  case $base in https://*) ;; *) base=$REPO/rpm/$rel ;; esac
-  if ! curl -fsS --connect-timeout 20 -o /dev/null "${base%/}/repodata/repomd.xml" 2>"$tmp/err"; then
-    if grep -q ' 404' "$tmp/err"; then
-      say "Cloudflare has no WARP packages for release $rel of this Linux." >&2
-      exit 11
-    fi
+  # 0: Cloudflare has packages for release $1; 1: it hasn't (404); 2: its server couldn't be reached.
+  has_release() {
+    base=$(sed -n 's/^baseurl=//p' "$tmp/repo" | head -n 1 | sed "s/\$releasever/$1/")
+    case $base in https://*) ;; *) base=$REPO/rpm/$1 ;; esac
+    curl -fsS --connect-timeout 20 --max-time 60 -o /dev/null "${base%/}/repodata/repomd.xml" 2>"$tmp/err" && return 0
+    grep -q ' 404' "$tmp/err" && return 1
+    return 2
+  }
+  use=$rel
+  has_release "$rel"; st=$?
+  # A new Fedora often comes out before Cloudflare builds for it, and its packages for the one
+  # or two releases before install there. (Not on RHEL: a new major release is a bigger step.)
+  if [ $st = 1 ] && [ -n "$fedora" ]; then
+    for older in $((rel - 1)) $((rel - 2)); do
+      has_release "$older"; st=$?
+      if [ $st != 1 ]; then use=$older; break; fi
+    done
+  fi
+  if [ $st = 1 ]; then
+    say "Cloudflare has no WARP packages for release $rel of this Linux." >&2
+    exit 11
+  fi
+  if [ $st != 0 ]; then
     cat "$tmp/err" >&2
     say "Couldn't reach Cloudflare's package server. This network may block it." >&2
     exit 12
+  fi
+  if [ "$use" != "$rel" ]; then
+    say "Cloudflare has no WARP packages for Fedora $rel yet; using the ones for Fedora $use."
+    # The repository stays on that release. skip_if_unavailable: once Cloudflare drops it, dnf
+    # warns about this repository instead of refusing to work.
+    sed "s/\$releasever/$use/g" "$tmp/repo" > "$tmp/repo.pinned" || exit 1
+    if [ -n "$(tail -c 1 "$tmp/repo.pinned")" ]; then echo >> "$tmp/repo.pinned"; fi
+    echo 'skip_if_unavailable=1' >> "$tmp/repo.pinned"
+    mv "$tmp/repo.pinned" "$tmp/repo" || exit 1
   fi
   # Cloudflare replaced its key on 2025-09-12; an older copy must go first.
   rpm -e 'gpg-pubkey(4fa1c3ba-61abda35)' >/dev/null 2>&1 || true

@@ -37,6 +37,8 @@ START HERE (6 STEPS)
    cloudflare-warp package. This takes a minute or two.
    Cloudflare makes WARP for Ubuntu, Debian, Fedora and RHEL. On other Linux,
    see https://one.one.one.one (Arch Linux: cloudflare-warp-bin in the AUR).
+   A new Fedora often comes out before Cloudflare builds WARP for it. Then
+   Splitwire installs Cloudflare's WARP for the Fedora release before it.
 
 4. Accept WARP's terms
    Click "Set up WARP" in Splitwire. A terminal opens and runs
