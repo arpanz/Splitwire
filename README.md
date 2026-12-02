@@ -3,7 +3,7 @@
 <h1 align="center">Splitwire</h1>
 
 <p align="center"><b>Cloudflare WARP that connects on networks that block it.</b><br>
-For macOS, Windows and Android.</p>
+For macOS, Windows, Linux and Android.</p>
 
 <p align="center"><a href="https://arpanz.github.io/Splitwire/"><b>Website and live demo</b></a> ·
 <a href="https://github.com/arpanz/Splitwire/releases/latest"><b>Download</b></a></p>
@@ -13,7 +13,7 @@ Many campus, office and some ISP networks block Cloudflare WARP: the WARP app si
 doesn't block, connects through it, and checks every 90 seconds that your test sites actually
 open. (See [why it connects when the WARP app doesn't](#why-it-connects-when-the-warp-app-doesnt).)
 
-On **macOS** and **Windows**, Splitwire drives the official WARP client, and adds a second option
+On **macOS**, **Windows** and **Linux**, Splitwire drives the official WARP client, and adds a second option
 for when WARP isn't an option: a local [ByeDPI](https://github.com/hufrea/byedpi) bypass for
 sites blocked by **site name (SNI)**. On **Android**, WARP is built in: no WARP app, no account.
 
@@ -29,7 +29,7 @@ they were.
 </p>
 
 <p align="center"><b><a href="https://github.com/arpanz/Splitwire/releases/latest">Download</a></b>:
-macOS app, Android APK, Windows zip.</p>
+macOS app, Android APK, Windows zip, Linux tarball.</p>
 
 ---
 
@@ -42,10 +42,11 @@ macOS app, Android APK, Windows zip.</p>
 - [Screenshots](#screenshots)
 - [Install](#install)
 - [Windows](#windows)
+- [Linux](#linux)
 - [Android](#android)
 - [Using it](#using-it)
 - [Cloudflare WARP](#cloudflare-warp)
-- [The bypass (macOS, Windows)](#the-bypass-macos-windows)
+- [The bypass (macOS, Windows, Linux)](#the-bypass-macos-windows-linux)
 - [Sites](#sites)
 - [Flags](#flags)
 - [What to expect](#what-to-expect)
@@ -75,14 +76,14 @@ can't block them without breaking a large part of the web. Splitwire uses that:
    WireGuard handshake.
 2. **It uses WireGuard, not MASQUE, and gets WARP a WireGuard key.** Newer WARP versions prefer
    MASQUE, which did not connect on the network this was built on, so Splitwire switches the
-   tunnel to WireGuard. On macOS and Windows that isn't always enough: a WARP registered since
+   tunnel to WireGuard. On macOS, Windows and Linux that isn't always enough: a WARP registered since
    MASQUE became the default holds a P-256 key that only MASQUE uses, and with it WARP dials
    MASQUE whatever the protocol setting says. Splitwire gets it a WireGuard key
    (`warp-cli tunnel rotate-keys` with the protocol on WireGuard). That needs Cloudflare's API,
    which such networks often block too, so Splitwire does it the first time WARP connects on a
    network that reaches Cloudflare. If that never happened, it's a one-time trip to a phone's
    hotspot (see [below](#if-setup-is-blocked-use-a-hotspot-or-mobile-data-once)).
-3. **It saves what worked.** The endpoint is stored (on macOS and Windows, in WARP's own settings
+3. **It saves what worked.** The endpoint is stored (on macOS, Windows and Linux, in WARP's own settings
    via `warp-cli tunnel endpoint set`), so next time WARP connects straight away.
 4. **On Android it also registers itself**, and works around a blocked registration API (see
    [below](#if-setup-is-blocked-use-a-hotspot-or-mobile-data-once)). It also adds the 3 "reserved" bytes
@@ -108,7 +109,7 @@ network, and the health check shows you whether it works on yours.
 </p>
 
 WARP needs a **one-time setup** that has to reach Cloudflare: a free WARP device is registered
-with Cloudflare's API, and on macOS and Windows WARP also needs a WireGuard key (see
+with Cloudflare's API, and on macOS, Windows and Linux WARP also needs a WireGuard key (see
 [above](#why-it-connects-when-the-warp-app-doesnt)). Some networks block that too. **The setup
 only has to get through once.** After that, WARP works on the blocked Wi-Fi as well, because the
 tunnel uses other addresses (see above).
@@ -124,7 +125,8 @@ tunnel uses other addresses (see above).
     <img src="docs/screenshots/android-blocked-dark.png" width="230" alt="The same screen in dark mode">
   </p>
 
-- **Mac and Windows:** the WARP app registers itself when you first open it and accept its terms.
+- **Mac, Windows and Linux:** the WARP app registers itself when you first open it and accept its
+  terms (on Linux: **Set up WARP** in Splitwire, which runs `warp-cli registration new`).
   Splitwire then gets it a WireGuard key by itself the first time WARP connects on a network that
   reaches Cloudflare: the panel shows *Finishing WARP's setup…* for up to a minute, and WARP may
   turn off and on. Usually that's all. If the key is still missing on a network that blocks this
@@ -155,7 +157,7 @@ curl -v https://store.steampowered.com -o /dev/null 2>&1 | grep -Ei 'connected|r
 
 | What you see | Meaning | What helps |
 |---|---|---|
-| `Connected to …` then `Connection reset by peer` right after the TLS hello | Blocked by site name (SNI) | WARP, or the bypass (macOS, Windows) |
+| `Connected to …` then `Connection reset by peer` right after the TLS hello | Blocked by site name (SNI) | WARP, or the bypass (macOS, Windows, Linux) |
 | `Failed to connect` or `Timeout was reached`, and no `Connected to …` line | Blocked by IP address | WARP only |
 | The page loads | Not blocked | Not needed |
 
@@ -177,7 +179,7 @@ curl -sk -o /dev/null -w '%{http_code}\n' --resolve www.example.com:443:$IP http
   first time.
 - **Plain words when something needs doing.** The WARP card says what's wrong and what to do, in
   numbered steps and a button to act. The technical detail is under *What does this mean?*.
-- **The bypass second** (macOS, Windows). ByeDPI reshapes the first packet of each HTTPS
+- **The bypass second** (macOS, Windows, Linux). ByeDPI reshapes the first packet of each HTTPS
   connection so the firewall can't read the site name. It has its own switch and works without
   WARP installed.
 - **A panel, not a menu.** Click the icon for WARP's state, the bypass, and every test site's
@@ -197,8 +199,13 @@ curl -sk -o /dev/null -w '%{http_code}\n' --resolve www.example.com:443:$IP http
   the network (`-i`, `-p`, `-D`…) are refused.
 - **Picture guides.** **Help** (in the panel and the right-click menu) opens a one-page guide to
   every step, in pictures. It ships with the app, so it works offline.
+- **Says when there's a new version.** Once a day it asks GitHub for the newest release, and a card
+  at the top of the panel shows the one line to update with. It never downloads or installs
+  anything itself; Settings → **Check for updates** turns it off.
 - **Open at Login**, single instance, and a plain-text log.
 - macOS: universal app (Apple Silicon and Intel), about a 2 MB download, macOS 14 or later.
+- Linux: 64-bit (x86_64), GNOME, KDE Plasma and the desktops that use GNOME's proxy setting
+  (Cinnamon, MATE, Budgie, XFCE, Pantheon). See [Linux](#linux).
 
 ---
 
@@ -283,6 +290,33 @@ the app).
 Lost? `Start here.png` in the install folder shows every step in pictures; **Help** in the panel
 opens it.
 
+### On Linux
+
+1. Open **Terminal**, paste this and press Enter:
+
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/arpanz/Splitwire/main/install.sh | bash
+   ```
+
+   It installs Splitwire in your home folder and your apps menu, with no password. If libraries
+   Splitwire needs are missing (WebKitGTK 4.1, an AppIndicator library, curl), it offers to
+   install them with `sudo`.
+2. If you don't have Cloudflare WARP yet, the installer offers to get it: press Enter, type your
+   password, and it installs Cloudflare's `cloudflare-warp` package from Cloudflare's own package
+   repository. Then it runs `warp-cli registration new`, where you read Cloudflare's terms and
+   type `y`. Skipped it? Click **Get Cloudflare WARP**, then **Set up WARP**, in Splitwire's
+   window later. (If the network blocks Cloudflare, do this step on your phone's hotspot:
+   [why](#if-setup-is-blocked-use-a-hotspot-or-mobile-data-once).)
+3. Splitwire's window opens (later, find **Splitwire** in your apps). Turn **WARP** on and wait for
+   **WARP is on**. On a network that blocks WARP this can take up to about 7 minutes the first
+   time; the window shows how far it is, and **Stop** gives up.
+4. Only if Splitwire says **One-time setup: use your phone's hotspot**: connect to the hotspot,
+   click **Turn WARP on**, wait for **Done. WARP is set up.**, then go back to your usual Wi-Fi.
+   WARP turns on by itself.
+
+Lost? `Start here.png` in the install folder shows every step in pictures; **Help** in the window
+opens it.
+
 ### On Android
 
 1. On your phone, download
@@ -309,6 +343,9 @@ with a paid Apple or Microsoft certificate, so a downloaded copy gets a warning 
 - **Windows** (`Splitwire-windows-x64.zip`): extract the whole zip to a folder and run
   `Splitwire.exe`. If SmartScreen says "Windows protected your PC", click **More info → Run
   anyway**. `Start here.png` in the zip shows every step in pictures.
+- **Linux** (`Splitwire-linux-x64.tar.gz`): unpack it and run `./install.sh` in the `Splitwire`
+  folder (it installs that folder, as the one-line installer would). Or just run `./Splitwire`
+  from there; keep `ciadpi` next to it.
 
 The installers above avoid these warnings: files they download aren't marked as coming from the
 internet. `SHA256SUMS.txt` in the release lists each file's checksum.
@@ -324,7 +361,7 @@ open ~/Applications/Splitwire.app
 ```
 
 `./build.sh` alone builds `Splitwire.app` in the repo folder without installing it. For
-Windows and Android, see their sections below.
+Windows, Linux and Android, see their sections below.
 
 > Used the earlier build called **ByeDPI Bar**? Quit it and delete it first, so two apps don't
 > manage the proxy settings at once. Splitwire recognises and cleans up the settings it left.
@@ -417,6 +454,88 @@ changes your proxy settings and puts them back.
 
 ---
 
+## Linux
+
+The Linux port is the Windows port's code ([`windows/`](windows), Rust and Tauri) with a Linux
+system layer, and packaging in [`linux/`](linux). The same window, Settings and WARP logic. CI
+builds it on Ubuntu 22.04 and runs the same end-to-end self-test there (real GNOME proxy
+settings in a D-Bus session, ciadpi, the PAC, a crash and the next start), installs
+Cloudflare's WARP package with the app's own script, and runs the installer against the
+tarball. It has **not yet been tried on a real filtered network**, so expect rough edges.
+
+**Install:** see [Install](#on-linux) (one Terminal line, no password for Splitwire). It installs
+to `~/.local/share/splitwire`, with a `splitwire` command in `~/.local/bin` and an entry in your
+apps menu. Needs 64-bit (x86_64) Linux with glibc 2.35 or newer, WebKitGTK 4.1, an AppIndicator
+library and curl: Ubuntu 22.04+, Debian 12+, Fedora 39+, Linux Mint 21+ and similar.
+
+The tarball holds `Splitwire`, `ciadpi` (keep them together), both licences, `README-Linux.txt`,
+`Start here.png` (the picture guide that **Help** opens), `get-warp.sh`, `install.sh` and the
+icon. Newer builds are on the latest run of the
+[Linux workflow](https://github.com/arpanz/Splitwire/actions/workflows/linux.yml) (artifact
+`Splitwire-linux-x64`). Builds from `main` carry a provenance attestation
+(`gh attestation verify Splitwire-linux-x64.tar.gz -R arpanz/Splitwire`).
+
+**What's different:**
+
+| | Windows | Linux |
+|---|---|---|
+| The panel | A frameless panel above the tray icon | An ordinary small window (in the taskbar; closing it hides it). Tray icons on Linux only have a menu, and stock GNOME has none at all, so Splitwire opens its window whenever you start it from the apps menu. Where there is a tray (KDE, Cinnamon, XFCE, Ubuntu's GNOME), its menu shows the state and has **Open Splitwire** and the switches |
+| Decoy packets | Available | **Available.** The default flags end with upstream ByeDPI's Linux decoy recipe (below) |
+| Setting it changes | Per-user WinINet proxy settings | GNOME's proxy setting (`gsettings org.gnome.system.proxy`: `mode` and `autoconfig-url` only), which GNOME, Cinnamon, MATE, Budgie, XFCE and Pantheon use, and Chrome and Firefox read. In a KDE Plasma session, KDE's (`kioslaverc`: `ProxyType` and `Proxy Config Script`) and GNOME's. No root |
+| Restoring | Saved before any change; put back on Turn Off, Quit, ciadpi exiting, sign-out, next launch | Same, and on SIGTERM, SIGINT and SIGHUP. ciadpi dies with the app (`PR_SET_PDEATHSIG`). A logout can end Splitwire before it puts things back, so while your old settings are saved and Open at Login is off, a login entry (`io.github.arpanz.splitwire-recover.desktop`, `Splitwire --recover`) puts them back at the next login and removes itself |
+| Open at Login | `HKCU\…\Run` | `~/.config/autostart/io.github.arpanz.splitwire.desktop` |
+| Getting WARP | Downloads Cloudflare's signed installer and starts it | Installs the `cloudflare-warp` package from Cloudflare's repository (`pkg.cloudflareclient.com`) with [`linux/get-warp.sh`](linux/get-warp.sh), run as root through `pkexec`, which shows your desktop's password dialog. apt (Ubuntu, Debian and derivatives) and dnf (Fedora, RHEL). Elsewhere the card points to [one.one.one.one](https://one.one.one.one/) |
+| WARP's terms | Accepted in the WARP app | **Set up WARP** opens a terminal running `warp-cli registration new`; you read the terms and type `y`. Splitwire never accepts them for you |
+| Picture guide | `Start here.png` next to `Splitwire.exe` | `Start here.png` next to `Splitwire` |
+| Settings | `%APPDATA%\Splitwire\` | `~/.config/Splitwire/` (`settings.json`, and `owned.json` while your old settings are saved) |
+| Log | `%LOCALAPPDATA%\Splitwire\Splitwire.log` | `~/.local/state/Splitwire/Splitwire.log` |
+
+Default flags on Linux:
+
+```
+--tlsrec 1+s -A torst,ssl_err --tlsrec 1:30:1+s -A torst,ssl_err --tlsrec 1+s -d 1+s -A torst,ssl_err --fake -1 --md5sig
+```
+
+The first three groups match macOS (a bare `--disorder` works as intended on Linux). The last is
+upstream ByeDPI's Linux decoy recipe: a fake ClientHello carrying a TCP MD5 signature option,
+which servers drop but many filters read. It comes last, so it only runs for IPs where the others
+failed.
+
+**Known limits:**
+
+- **Browsers that ignore the desktop's proxy setting** don't use the bypass: Flatpak and Snap
+  browsers may not see it, and Firefox only does with *Use system proxy settings* (its default).
+  Apps with their own proxy settings ignore it too. WARP covers everything.
+- **Desktops without GNOME's or KDE's proxy setting** (a bare window manager without
+  `gsettings-desktop-schemas`): the bypass can't turn on there; it stops with "this desktop has
+  no system proxy setting Splitwire can change". Installing `gsettings-desktop-schemas` gives it
+  GNOME's setting, which Chrome and Firefox follow. WARP works either way.
+- **Get Cloudflare WARP needs a polkit agent** for its password dialog (every full desktop has
+  one). Without it the card shows the command to type instead.
+- **x86_64 only** for now, and only glibc distributions.
+- **Not yet tested on a real filtered network.**
+
+To undo everything by hand, see `README-Linux.txt` in the tarball.
+
+**Build from source.** On Ubuntu or Debian:
+
+```sh
+sudo apt install build-essential pkg-config libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
+git clone --recursive https://github.com/arpanz/Splitwire.git
+cd Splitwire
+make -C vendor/byedpi                       # ciadpi, with Linux's decoys
+cd windows
+cargo build --release
+cp ../vendor/byedpi/ciadpi target/release/
+target/release/Splitwire
+```
+
+`target/release/splitwire-selftest ../vendor/byedpi/ciadpi` runs the same end-to-end check as CI.
+It changes your proxy settings and puts them back. `brand/make_guide.sh linux` renders
+`linux/Start here.png`.
+
+---
+
 ## Android
 
 An Android app lives in [`android/`](android). It does one thing: **Cloudflare WARP**, built
@@ -489,7 +608,7 @@ while, which broke the bypass for it too.
 
 | Tab | What's there |
 |---|---|
-| **General** | **Open at Login** (if the bypass was on when you quit, it turns back on; WARP keeps its own on/off state). **Bypass for**: All websites (default) or Only your chosen sites. Under **Advanced**: **ByeDPI flags** (empty = default; new flags are test-run and rejected with ByeDPI's own error if they don't work), and the **Saved WARP address**, the endpoint Splitwire saved in WARP's settings, if any |
+| **General** | **Open at Login** (if the bypass was on when you quit, it turns back on; WARP keeps its own on/off state). **Check for updates** (once a day; on by default). **Bypass for**: All websites (default) or Only your chosen sites. Under **Advanced**: **ByeDPI flags** (empty = default; new flags are test-run and rejected with ByeDPI's own error if they don't work), and the **Saved WARP address**, the endpoint Splitwire saved in WARP's settings, if any |
 | **Test Sites** | The sites checked every 90 s. Use ones that are blocked on your network |
 | **Sites for the bypass** | The list used by "Only your chosen sites". Subdomains included |
 
@@ -499,10 +618,13 @@ The text boxes don't do smart dashes or quotes, so `--tlsrec` stays `--tlsrec`.
 
 ## Cloudflare WARP
 
-On macOS and Windows, Splitwire drives the official [WARP client](https://one.one.one.one/)
+On macOS, Windows and Linux, Splitwire drives the official [WARP client](https://one.one.one.one/)
 through `warp-cli`. If it isn't installed, the installers and the panel's **Get Cloudflare WARP**
 button download Cloudflare's own installer, check it is signed by Cloudflare, and open it. It asks for your password or admin permission, because WARP runs as a system service; then
-accept Cloudflare's terms once in WARP's own app. (Android
+accept Cloudflare's terms once in WARP's own app. On Linux it installs Cloudflare's
+`cloudflare-warp` package from Cloudflare's repository instead (your password, through `pkexec`),
+and **Set up WARP** opens a terminal for `warp-cli registration new`, where you accept the terms
+(see [Linux](#linux)). (Android
 has WARP built in; see [Android](#android).) WARP is the panel's main switch. Splitwire checks its state every 10 seconds (every 2 while the panel is open), so the menu
 bar shield is right even when you change WARP elsewhere.
 
@@ -573,14 +695,15 @@ warp-cli tunnel protocol reset
 
 You can leave the Splitwire bypass on while WARP is connected. It just adds nothing.
 
-Splitwire never accepts Cloudflare's terms for you. Set WARP up once in its own app first.
+Splitwire never accepts Cloudflare's terms for you. Set WARP up once in its own app first (on
+Linux: `warp-cli registration new`, which **Set up WARP** opens in a terminal).
 
 ---
 
-## The bypass (macOS, Windows)
+## The bypass (macOS, Windows, Linux)
 
 The second option, for sites blocked by name, when WARP isn't installed or isn't wanted.
-The macOS details are below; [Windows](#windows) differs where noted there.
+The macOS details are below; [Windows](#windows) and [Linux](#linux) differ where noted there.
 
 ### The block
 
@@ -726,7 +849,8 @@ you what works on yours.
 ## Limitations
 
 - **macOS ByeDPI has no decoys.** Splitting alone doesn't fool every firewall for every name.
-  Linux, Windows ([Sidestep](https://github.com/Cosmic-Infinity/Sidestep), GoodbyeDPI) and Android
+  Splitwire on Windows and Linux adds decoys, and other tools on Windows
+  ([Sidestep](https://github.com/Cosmic-Infinity/Sidestep), GoodbyeDPI) and Android
   ([ByeDPIAndroid](https://github.com/dovecoteescapee/ByeDPIAndroid)) can do more.
 - **IP blocks can't be fixed** by reshaping the hello. Use WARP, or another network.
 - **Only apps that follow macOS proxy settings** use it: Safari, Chrome, Brave, Edge, Firefox (with
@@ -803,7 +927,8 @@ Items*. After rebuilding, check the tick again: the new build has a new signatur
   is out (it never downloads or installs it). Settings → **Check for updates** turns that off. On
   Android it also registers a device with Cloudflare's client API.
 - It changes one system setting, the auto-proxy URL of your hardware network services, and puts
-  it back.
+  it back. (Windows: the per-user proxy settings. Linux: GNOME's proxy mode and auto-config URL,
+  and KDE's in a Plasma session.)
 - **WARP** sends your traffic through Cloudflare, under
   [Cloudflare's terms and privacy policy](https://www.cloudflare.com/application/privacypolicy/).
   Your network sees only an encrypted tunnel to Cloudflare.
@@ -838,6 +963,18 @@ Remove-Item "$([Environment]::GetFolderPath('Programs'))\Splitwire.lnk"
 WARP's own settings are undone the same way as on the Mac (`warp-cli tunnel endpoint reset`, and
 optionally `warp-cli tunnel protocol reset`); `README-Windows.txt` has the full paths.
 
+**Linux:** Settings → turn off **Open at Login**, then **Quit** in the window. Then in a terminal:
+
+```sh
+rm -rf ~/.local/share/splitwire ~/.config/Splitwire ~/.local/state/Splitwire
+rm -f ~/.local/bin/splitwire ~/.local/share/applications/io.github.arpanz.splitwire.desktop
+rm -f ~/.config/autostart/io.github.arpanz.splitwire*.desktop
+rm -f ~/.local/share/icons/hicolor/256x256/apps/io.github.arpanz.splitwire.png
+```
+
+WARP's own settings are undone as on the Mac; to remove WARP itself, `sudo apt remove
+cloudflare-warp` (or `sudo dnf remove cloudflare-warp`). `README-Linux.txt` has the details.
+
 **Android:** uninstall it like any app (long-press the icon → App info → Uninstall).
 
 ---
@@ -858,21 +995,27 @@ Sources/
   Warp.swift      warp-cli wrapper, WireGuard key, endpoint search
 vendor/byedpi     ByeDPI, as a git submodule (pinned)
 build.sh          builds the universal, ad-hoc-signed Splitwire.app
-install.sh        the one-line macOS installer (downloads the latest release)
+install.sh        the one-line macOS and Linux installer (downloads the latest release)
 install.ps1       the one-line Windows installer (CI runs it against each build)
 Info.plist        menu-bar-only app (LSUIElement)
 brand/            the icon: make_icons.py draws the macOS, Windows and README icons from one mark
   hotspot-once-*.png  the drawing on the one-time hotspot card (light and dark)
   guide/          the picture guides as HTML, and the rendered Start here (Mac).png
-  make_guide.sh   renders them to brand/guide/Start here (Mac).png and windows/Start here.png
-windows/          the Windows port, a Cargo workspace
+  make_guide.sh   renders them to brand/guide/Start here (Mac).png, windows/ and linux/Start here.png
+windows/          the Windows and Linux app, a Cargo workspace
   core/           splitwire-core: proxy settings, ciadpi, PAC server, checks, WARP, controller
-  core/src/bin/selftest.rs  splitwire-selftest, the end-to-end check CI runs on Windows
-  app/            Splitwire.exe: the Tauri 2 shell (tray icon, panel, Settings window)
+                  (WinINet on Windows; GNOME and KDE proxy settings on Linux)
+  core/src/bin/selftest.rs  splitwire-selftest, the end-to-end check CI runs on Windows and Linux
+  app/            Splitwire(.exe): the Tauri 2 shell (tray icon, panel, Settings window)
   build-ciadpi.sh cross-compiles ciadpi.exe with mingw-w64 into windows/dist/
   README-Windows.txt  the read-me shipped in the zip
   Start here.png  the picture guide shipped in the zip
 .github/workflows/windows.yml  builds ciadpi.exe, tests, self-tests and packages the zip
+linux/            Linux packaging
+  get-warp.sh     installs Cloudflare's cloudflare-warp package (the app and install.sh run it)
+  README-Linux.txt  the read-me shipped in the tarball
+  Start here.png  the picture guide shipped in the tarball
+.github/workflows/linux.yml  builds ciadpi, tests, self-tests, installs WARP, packages the tarball
 android/          the Android app (Kotlin, Jetpack Compose), WARP only
   app/src/main/java/io/github/arpanz/splitwire/
     Controller.kt   on/off and WARP jobs, one at a time; the UI state

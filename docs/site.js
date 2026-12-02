@@ -23,6 +23,12 @@ const PLAT = {
            'SmartScreen? Click <b>More info → Run anyway</b>.',
            'Click the shield in the tray. No WARP yet? Click <b>Get Cloudflare WARP</b>, then accept its terms in WARP\'s app.',
            'Turn <b>WARP</b> on and wait for <b>WARP is on</b>. On a network that blocks WARP this can take up to 7 minutes.'] },
+  linux:   { name: 'Linux',   file: 'Splitwire-linux-x64.tar.gz', size: 5242880, label: 'Download for Linux', note: 'new',
+    extra: '<p>Easier: install from Terminal. It adds Splitwire to your apps and offers Cloudflare WARP.</p><div class="cmd"><code class="mono">curl -fsSL https://raw.githubusercontent.com/arpanz/Splitwire/main/install.sh | bash</code><button class="copy" type="button" data-copy="curl -fsSL https://raw.githubusercontent.com/arpanz/Splitwire/main/install.sh | bash" aria-label="Copy command"><span>Copy</span></button></div>',
+    next: ['Unpack it and run <b>./install.sh</b> in the <b>Splitwire</b> folder. <b>Start here.png</b> shows every step in pictures.',
+           'Splitwire\'s window opens. Later, find <b>Splitwire</b> in your apps.',
+           'No WARP yet? Click <b>Get Cloudflare WARP</b> and type your password, then <b>Set up WARP</b> and accept Cloudflare\'s terms.',
+           'Turn <b>WARP</b> on and wait for <b>WARP is on</b>. On a network that blocks WARP this can take up to 7 minutes.'] },
   android: { name: 'Android', file: 'Splitwire-android.apk',     size: 13065041, label: 'Download for Android',
     next: ['Open <b>Splitwire-android.apk</b>. If asked, allow your browser to install apps.',
            'Open Splitwire, tap <b>Agree and turn on</b>, then <b>OK</b>.',
@@ -60,8 +66,7 @@ function setupCTAs() {
   const det = $('[data-detected]');
   if (det) {
     det.innerHTML = known ? `Looks like you're on <b>${PLAT[known].name}</b>. Not right? Pick another.`
-      : os === 'ios' ? "Splitwire isn't on iPhone or iPad. For a Mac, a Windows PC or an Android phone, pick below."
-      : os === 'linux' ? 'No Linux build yet. For a Mac, a Windows PC or an Android phone, pick below.'
+      : os === 'ios' ? "Splitwire isn't on iPhone or iPad. For a Mac, a Windows or Linux PC, or an Android phone, pick below."
       : 'Pick your platform. The latest release, straight from GitHub.';
   }
 }
