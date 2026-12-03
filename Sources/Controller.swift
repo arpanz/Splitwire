@@ -802,7 +802,7 @@ final class Controller {
         if let refused = Warp.connect() { return refused }
         if Warp.waitConnected(Warp.tryTimeout) {
             Log.write("WARP connected \(how) after \(String(format: "%.1f", Date().timeIntervalSince(started))) s")
-            return self.rekeyIfFresh(job)
+            return self.rekeyIfFresh(job) ?? Warp.settleRoute(progress: { i, n in job.progress(.route(i: i, n: n)) })
         }
         if let noKey {
             // Without a WireGuard key every endpoint fails the same way.
@@ -865,7 +865,7 @@ final class Controller {
         job.confirmSetup()
         let started = Date()
         switch Warp.findEndpoint(maxTries: Warp.searchTries, progress: { i, n in job.progress(.trying(i: i, n: n, started: started)) }) {
-        case .success: return nil
+        case .success: return Warp.settleRoute(progress: { i, n in job.progress(.route(i: i, n: n)) })
         case .failure(let f): return f
         }
     }

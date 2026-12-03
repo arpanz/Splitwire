@@ -659,6 +659,25 @@ blocked, and WARP connected over WireGuard when forced to `188.114.97.1:854` or
   at *Connecting* on its own, runs the search by itself. Each try's time is in the log. On Windows
   the search also stops early if WARP's own log shows it dialing MASQUE on two tries in a row
   although it's set to WireGuard; the panel then says **Cloudflare WARP needs an update**.
+- **The route.** Some networks spread traffic over more than one upstream link, chosen from
+  each connection's addresses and ports, so WARP can land in a different Cloudflare city
+  depending on its local port. On the network this was built on, it was Singapore (about 85 ms
+  round trips) or Marseille (about 140 ms, and much further from Asian game and web servers).
+  WARP keeps its port when it reconnects to the same endpoint, so turning it off and on lands on
+  the same route; changing the endpoint setting gets it a new port. So once WARP is on with an
+  endpoint override (from the search), Splitwire times a few TCP connects through it to
+  Cloudflare's edge and reads which city answered. Unless the route is under 50 ms, it gets WARP
+  a new port (the endpoint set to another address and straight back, so your endpoint stays) and
+  reconnects, to see other routes (*Checking for a faster route: i of 8*). One timing can be
+  noisy, so each city counts with its fastest timing seen. Splitwire keeps a route whose city is
+  as good as the best seen, once it knows two cities (so this is the faster one) or after three
+  connects. It remembers the cities for a day, so next time a draw on the fast city is kept at
+  once and a draw on the slow one is rerolled straight away. A remembered city that 5 or more
+  draws in one run never reach (another network, say) is forgotten. That's at most 8 connects and
+  60 s, usually 1 to 3 connects of a few seconds each. It can still end on the slow route when
+  the draws go against it: turn WARP off and on with Splitwire's switch to try again. On WARP's
+  own addresses (no override, an open network) the route is left as it is. The log shows each
+  route, for example `WARP route: 84 ms via SIN`.
 - **Turning WARP off** disconnects it. The endpoint override stays in WARP's settings (it only
   affects WARP itself, never your normal connection).
 

@@ -59,6 +59,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         controller.launch()
         if CommandLine.arguments.contains("--toggle-test") { runToggleTest() }
+        // Development aid: turns WARP on the way the switch does, to check the route step live.
+        if CommandLine.arguments.contains("--warp-on-test") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { Log.write("warp-on-test: setWarp(true)"); self.model.setWarp(true) }
+        }
     }
 
     /// Development aid: drives the same path as the switch (off, on, then five quick flips)

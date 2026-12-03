@@ -742,6 +742,306 @@ pub fn find_endpoint(max_tries: usize, progress: &mut dyn FnMut(usize), stop: &d
     Err(end.unwrap_or(if stop() { SearchEnd::Stopped } else { SearchEnd::NoneWorked(tried) }))
 }
 
+// -- The route WARP lands on -------------------------------------------------------------------
+//
+// On the network this was built on, WARP's traffic takes one of two routes: Cloudflare in
+// Singapore (about 85 ms round trips) or in Marseille (about 140 ms, and much further from Asian
+// game and web servers). The upstream picks the link from the packets' addresses and ports, so
+// the route is fixed for one local port and endpoint. WARP keeps its local port across
+// reconnects to the same endpoint, so a plain reconnect lands on the same route every time; a
+// change to the endpoint setting gets it a new port. Measured 2026-12-03 on macOS: same port,
+// same city on every reconnect; setting another endpoint and straight back (no connect in
+// between) gave a new port each time, and the city changed between Marseille and Singapore.
+// So after connecting, Splitwire times the tunnel, and while the route is slower than one it
+// has seen, it switches the endpoint away and back and reconnects (`reroll`). The endpoint
+// the user had stays.
+
+/// Connects WARP makes at most to find a fast route (the first included).
+pub const ROUTE_TRIES: usize = 8;
+/// Connects before a route can be kept while only one city is known: three alike say a little
+/// (all slow 1 time in 8 where two routes are equally likely), two say less.
+const ROUTE_SAMPLES: usize = 3;
+/// The route step's time limit: no reconnect starts after this, so the panel's switch (locked
+/// while it runs) isn't held for minutes on a network where connects are slow.
+const ROUTE_BUDGET: Duration = Duration::from_secs(60);
+/// How long the cities seen are remembered (`warp_routes.txt`): a fresh draw knows at once
+/// whether it landed on the fast one.
+const ROUTE_MEMORY_S: u64 = 24 * 3600;
+/// A route this fast is kept at once: the nearest Cloudflare city, nothing to gain.
+const NEAR_MS: u32 = 50;
+
+/// The tunnel's round trip (the fastest of a few TCP connects to Cloudflare's edge through it:
+/// WARP answers TCP at the Cloudflare city it exits in) and that city's code ("SIN").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Route {
+    pub ms: u32,
+    pub colo: Option<String>,
+}
+
+/// The city in a Cloudflare reply: the suffix of its "CF-RAY: a644195988a3dc97-SIN" header
+/// (plain HTTP to 1.1.1.1 gets a redirect, which carries one too), else the "colo=" line of
+/// /cdn-cgi/trace.
+fn parse_colo(reply: &str) -> Option<String> {
+    let ray = reply.lines().find_map(|l| {
+        let (name, value) = l.split_once(':')?;
+        name.trim().eq_ignore_ascii_case("cf-ray").then(|| value.trim().rsplit_once('-').map(|(_, c)| c.to_string()))?
+    });
+    ray.or_else(|| reply.lines().find_map(|l| l.strip_prefix("colo=")).map(|c| c.trim().to_string()))
+        .filter(|c| !c.is_empty() && c.len() <= 5 && c.chars().all(|ch| ch.is_ascii_alphanumeric()))
+}
+
+/// Times the route WARP is on now: None if Cloudflare's edge can't be reached through it.
+pub fn measure_route() -> Option<Route> {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    let addr: SocketAddr = "1.1.1.1:80".parse().ok()?;
+    let timeout = Duration::from_secs(3);
+    let mut best: Option<Duration> = None;
+    let mut colo = None;
+    // The first connects after WARP comes up are often slow (up to about 1 s): a moment to
+    // settle, then the fastest of six counts.
+    std::thread::sleep(Duration::from_millis(500));
+    for i in 0..6 {
+        let started = std::time::Instant::now();
+        let Ok(mut s) = TcpStream::connect_timeout(&addr, timeout) else { continue };
+        let took = started.elapsed();
+        best = Some(best.map_or(took, |b| b.min(took)));
+        if i == 5 || (colo.is_none() && i >= 1) {
+            let _ = s.set_read_timeout(Some(timeout));
+            let _ = s.set_write_timeout(Some(timeout));
+            let req = b"GET /cdn-cgi/trace HTTP/1.1\r\nHost: 1.1.1.1\r\nConnection: close\r\n\r\n";
+            let mut reply = Vec::new();
+            if s.write_all(req).is_ok() {
+                // What arrived counts even if the read then times out (a kept-alive connection).
+                let mut buf = [0u8; 2048];
+                while reply.len() < 8192 {
+                    match s.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => reply.extend_from_slice(&buf[..n]),
+                    }
+                    if reply.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break; // the headers are in
+                    }
+                }
+            }
+            colo = parse_colo(&String::from_utf8_lossy(&reply)).or(colo);
+        }
+    }
+    best.map(|b| Route { ms: u32::try_from(b.as_millis()).unwrap_or(u32::MAX), colo })
+}
+
+/// As good as the best route seen: within 15 % (and 10 ms, for noise) of its round trip.
+fn as_good(ms: u32, best: u32) -> bool {
+    u64::from(ms) <= u64::from(best) * 115 / 100 + 10
+}
+
+/// The cities seen, each with its fastest round trip (one timing can be noisy: a route measured
+/// 84 ms on one connect and 177 ms on another), from this run and remembered ones.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct Seen {
+    cities: Vec<(String, u32)>,
+    /// The fastest timing with no city known.
+    unknown: Option<u32>,
+    /// Cities seen in this run (the others are remembered).
+    here: Vec<String>,
+}
+
+impl Seen {
+    fn add(&mut self, r: &Route) {
+        let Some(c) = &r.colo else {
+            self.unknown = Some(self.unknown.map_or(r.ms, |u| u.min(r.ms)));
+            return;
+        };
+        match self.cities.iter_mut().find(|(k, _)| k == c) {
+            Some(e) => e.1 = e.1.min(r.ms),
+            None => self.cities.push((c.clone(), r.ms)),
+        }
+        if !self.here.contains(c) {
+            self.here.push(c.clone());
+        }
+    }
+
+    fn best(&self) -> Option<u32> {
+        self.cities.iter().map(|e| e.1).chain(self.unknown).min()
+    }
+
+    /// How fast `r`'s route is: its city's best, or its own timing if the city is unknown.
+    fn speed(&self, r: &Route) -> u32 {
+        r.colo.as_ref().and_then(|c| self.cities.iter().find(|(k, _)| k == c)).map_or(r.ms, |e| e.1)
+    }
+
+    /// Forget remembered cities this run never reached: another network, or routes gone.
+    fn drop_unreached(&mut self) {
+        let here = self.here.clone();
+        self.cities.retain(|(k, _)| here.contains(k));
+    }
+
+    /// `warp_routes.txt`: the Unix time, then "SIN 84" lines.
+    fn to_text(&self, now: u64) -> String {
+        let mut t = format!("{now}\n");
+        for (c, ms) in &self.cities {
+            t.push_str(&format!("{c} {ms}\n"));
+        }
+        t
+    }
+
+    /// The cities in `text`, unless it is older than `ROUTE_MEMORY_S` (or from the future).
+    fn from_text(text: &str, now: u64) -> Seen {
+        let mut lines = text.lines();
+        let Some(saved) = lines.next().and_then(|l| l.trim().parse::<u64>().ok()) else { return Seen::default() };
+        if saved > now || now - saved > ROUTE_MEMORY_S {
+            return Seen::default();
+        }
+        let cities = lines.filter_map(|l| {
+            let (c, ms) = l.trim().split_once(' ')?;
+            let ok = !c.is_empty() && c.len() <= 5 && c.chars().all(|ch| ch.is_ascii_alphanumeric());
+            ok.then_some((c.to_string(), ms.trim().parse().ok()?))
+        });
+        Seen { cities: cities.collect(), ..Seen::default() }
+    }
+}
+
+fn routes_file() -> PathBuf {
+    crate::settings::data_dir().join("warp_routes.txt")
+}
+
+/// Draws after which a remembered city never reached counts as gone (another network): with
+/// two routes equally likely, a city still there is missed 1 time in 32.
+const FORGET_AFTER: usize = 5;
+
+/// Forget the remembered cities a run of `draws` connects never reached? Not after a stop (the
+/// app quitting) or a run cut short (by `ROUTE_BUDGET`, on a network where connects are slow).
+fn forget_unreached(draws: usize, stopped: bool) -> bool {
+    !stopped && draws >= FORGET_AFTER
+}
+
+fn route_text(r: &Route) -> String {
+    format!("{} ms via {}", r.ms, r.colo.as_deref().unwrap_or("an unknown city"))
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// Keep the route of connect `i` (1-based), `r`, already added to `seen`? When its city is as
+/// good as the best seen, and either two cities are known (so it is the faster one) or this is
+/// the `ROUTE_SAMPLES`th connect. With no city known: when it is a fifth faster than every
+/// timing before (`best_before`), or from that connect on, as good as the best.
+fn keep_route(i: usize, r: &Route, seen: &Seen, best_before: Option<u32>) -> bool {
+    let best = seen.best().unwrap_or(r.ms);
+    let good = as_good(seen.speed(r), best);
+    if r.colo.is_none() {
+        let clearly = best_before.is_some_and(|b| u64::from(r.ms) * 100 <= u64::from(b) * 80);
+        return clearly || (i >= ROUTE_SAMPLES && good);
+    }
+    good && (seen.cities.len() >= 2 || i >= ROUTE_SAMPLES)
+}
+
+/// Reconnects WARP on a new route: off, the endpoint setting changed to another candidate and
+/// straight back to `endpoint` (WARP then takes a new local port: see above), on. Err if WARP
+/// refused to connect, or its endpoint didn't go back (then it stays off: not left on an
+/// address the user didn't choose); else whether it connected.
+fn reroll(endpoint: &str, stop: &dyn Fn() -> bool) -> Result<bool, String> {
+    disconnect_and_wait(5);
+    let away = candidates().into_iter().find(|c| c != endpoint).unwrap_or_default();
+    log_failure(&format!("tunnel endpoint set {away}"), cmd(&["tunnel", "endpoint", "set", &away]));
+    let mut back = None;
+    for _ in 0..2 {
+        log_failure(&format!("tunnel endpoint set {endpoint}"), cmd(&["tunnel", "endpoint", "set", endpoint]));
+        back = endpoint_override();
+        if back.as_deref() == Some(endpoint) {
+            break;
+        }
+    }
+    if back.as_deref() != Some(endpoint) {
+        return Err(format!("WARP's endpoint reads {back:?} after putting back {endpoint}"));
+    }
+    connect()?;
+    Ok(wait_connected(30, stop))
+}
+
+/// WARP is connected (in full-tunnel mode): unless its route is near (`NEAR_MS`) or
+/// `keep_route` takes it, reroll and look again, at most `ROUTE_TRIES` connects and
+/// `ROUTE_BUDGET` in all. The cities seen are remembered for the next time. `progress(i)`
+/// (2-based: connect i of `ROUTE_TRIES`) before each reconnect. Ok with the route WARP ends on
+/// (None: not measured); Err(what happened) if a reconnect didn't connect.
+pub fn settle_route(progress: &mut dyn FnMut(usize), stop: &dyn Fn() -> bool) -> Result<Option<Route>, String> {
+    if !tunnelling() {
+        return Ok(None);
+    }
+    // Rerolling sets the endpoint, so only where it is already set (by the search: a network
+    // that blocks WARP's own addresses). On WARP's own addresses (an open network, often over
+    // MASQUE) the route is left as it is.
+    let Some(endpoint) = endpoint_override() else { return Ok(None) };
+    let Some(mut now) = measure_route() else {
+        crate::log!("WARP route: Cloudflare's edge didn't answer through the tunnel; not measured");
+        return Ok(None);
+    };
+    if now.ms <= NEAR_MS {
+        crate::log!("WARP route: {} (near; keeping it)", route_text(&now));
+        return Ok(Some(now));
+    }
+    let file = routes_file();
+    let mut seen = Seen::from_text(&std::fs::read_to_string(&file).unwrap_or_default(), unix_now());
+    if !seen.cities.is_empty() {
+        let known: Vec<String> = seen.cities.iter().map(|(c, ms)| format!("{c} {ms} ms")).collect();
+        crate::log!("WARP route: remembered {}", known.join(", "));
+    }
+    let started = std::time::Instant::now();
+    let mut kept;
+    let mut i = 1;
+    loop {
+        let before = seen.best();
+        seen.add(&now);
+        kept = keep_route(i, &now, &seen, before);
+        let slower = !as_good(seen.speed(&now), seen.best().unwrap_or(now.ms));
+        crate::log!("WARP route: {} (connect {i} of {ROUTE_TRIES}){}", route_text(&now),
+            if kept { "; keeping it" } else if slower { "; slower than one seen, trying again" } else { "; trying another" });
+        if kept || i == ROUTE_TRIES || stop() {
+            break;
+        }
+        if started.elapsed() > ROUTE_BUDGET {
+            crate::log!("WARP route: out of time after {i} connects");
+            break;
+        }
+        i += 1;
+        progress(i);
+        // It was connected a moment ago: a reconnect that doesn't come up gets a second go
+        // rather than leaving WARP off.
+        let mut up = false;
+        for _ in 0..2 {
+            up = reroll(&endpoint, stop)?;
+            if up || stop() {
+                break;
+            }
+            crate::log!("WARP route: reconnect {i} did not come up (last status: {}); once more", status_detail());
+        }
+        if stop() {
+            break;
+        }
+        if !up {
+            return Err(format!("WARP did not connect again (last status: {})", status_detail()));
+        }
+        match measure_route() {
+            Some(r) => now = r,
+            None => {
+                crate::log!("WARP route: not measured on connect {i}; keeping it");
+                return Ok(None);
+            }
+        }
+    }
+    if !kept {
+        crate::log!("WARP route: keeping {} without a faster one", route_text(&now));
+        if forget_unreached(i, stop()) {
+            seen.drop_unreached();
+        }
+    }
+    if let Err(e) = std::fs::write(&file, seen.to_text(unix_now())) {
+        crate::log!("could not save the WARP routes in {}: {e}", file.display());
+    }
+    Ok(Some(now))
+}
+
 // -- Getting WARP ------------------------------------------------------------------------------
 
 /// Cloudflare's direct link to the current WARP release for Windows (an .msi).
@@ -1204,6 +1504,79 @@ pub fn open_app() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn route_pieces() {
+        let trace = "fl=12f\nh=1.1.1.1\nip=104.28.1.2\nts=1.2\nvisit_scheme=http\ncolo=SIN\nsliver=none\nwarp=on\n";
+        assert_eq!(parse_colo(trace).as_deref(), Some("SIN"));
+        assert_eq!(parse_colo("HTTP/1.1 403 Forbidden\r\n\r\n"), None);
+        assert_eq!(parse_colo("colo=\n"), None);
+        let redirect = "HTTP/1.1 301 Moved Permanently\r\nServer: cloudflare\r\nLocation: https://1.1.1.1/cdn-cgi/trace\r\nCF-RAY: a644195988a3dc97-CCU\r\n\r\n<html>";
+        assert_eq!(parse_colo(redirect).as_deref(), Some("CCU"));
+        // Singapore (about 90 ms) after Marseille (about 140 ms): keep it; the other way: retry.
+        assert!(as_good(90, 140));
+        assert!(!as_good(140, 90));
+        assert!(as_good(100, 92) && as_good(110, 100) && !as_good(130, 100));
+        let route = |ms: u32, c: &str| Route { ms, colo: (!c.is_empty()).then(|| c.to_string()) };
+        // Feeds connects in order, starting from `memory`; whether each one is kept.
+        let run = |memory: &Seen, routes: &[Route]| -> Vec<bool> {
+            let mut seen = memory.clone();
+            routes.iter().enumerate().map(|(k, r)| {
+                let before = seen.best();
+                seen.add(r);
+                keep_route(k + 1, r, &seen, before)
+            }).collect()
+        };
+        let none = Seen::default();
+        // Nothing remembered: Marseille then Singapore: two cities, the faster one kept.
+        assert_eq!(run(&none, &[route(133, "MRS"), route(85, "SIN")]), [false, true]);
+        // Three alike: kept on the third.
+        assert_eq!(run(&none, &[route(133, "MRS"), route(134, "MRS"), route(135, "MRS")]), [false, false, true]);
+        // A noisy timing in the same city is not another route.
+        assert_eq!(run(&none, &[route(177, "MRS"), route(135, "MRS")]), [false, false]);
+        // Singapore first, then Marseille: back to Singapore, even if that timing is noisy
+        // (one Singapore connect measured 129 ms): its city's best counts.
+        assert_eq!(run(&none, &[route(84, "SIN"), route(160, "MRS"), route(129, "SIN")]), [false, false, true]);
+        // ... and never settles for Marseille once Singapore was seen.
+        assert_eq!(run(&none, &[route(88, "SIN"), route(132, "MRS"), route(140, "MRS"), route(135, "MRS")]), [false, false, false, false]);
+        // Remembered: a Singapore draw is kept on the first connect; Marseille never.
+        let text = "1000\nSIN 84\nMRS 133\n";
+        let memory = Seen::from_text(text, 1000 + 3600);
+        assert_eq!(memory.cities, [("SIN".to_string(), 84), ("MRS".to_string(), 133)]);
+        assert_eq!(run(&memory, &[route(97, "SIN")]), [true]);
+        assert_eq!(run(&memory, &[route(140, "MRS"), route(150, "MRS"), route(90, "SIN")]), [false, false, true]);
+        // A nearer city than any remembered (another network) is kept at once.
+        assert_eq!(run(&memory, &[route(60, "BOM")]), [true]);
+        // Old, future or broken memory is ignored.
+        assert!(Seen::from_text(text, 1000 + ROUTE_MEMORY_S + 1).cities.is_empty());
+        assert!(Seen::from_text(text, 999).cities.is_empty());
+        assert!(Seen::from_text("x\nSIN 84\n", 1000).cities.is_empty());
+        assert_eq!(Seen::from_text("1000\nSIN 84\nbad line\nA-B 3\n", 1000).cities, [("SIN".to_string(), 84)]);
+        // Saved and read back; cities a run never reached are dropped.
+        let mut s = memory.clone();
+        s.add(&route(81, "SIN"));
+        assert_eq!(Seen::from_text(&s.to_text(5000), 5000).cities, [("SIN".to_string(), 81), ("MRS".to_string(), 133)]);
+        s.drop_unreached();
+        assert_eq!(s.cities, [("SIN".to_string(), 81)]);
+        // ... but only after enough draws, and never on a stop.
+        assert!(forget_unreached(FORGET_AFTER, false) && forget_unreached(ROUTE_TRIES, false));
+        assert!(!forget_unreached(FORGET_AFTER - 1, false) && !forget_unreached(ROUTE_TRIES, true));
+        // Unknown cities: timings alone, as good as the best from the third connect.
+        assert_eq!(run(&none, &[route(140, ""), route(145, ""), route(138, "")]), [false, false, true]);
+        assert_eq!(run(&none, &[route(140, ""), route(100, "")]), [false, true]);
+        assert_eq!(run(&none, &[route(90, ""), route(140, ""), route(150, "")]), [false, false, false]);
+    }
+
+    /// Against the WARP installed here, which ends connected (and may reconnect):
+    /// `cargo test -p splitwire-core route_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn route_live() {
+        crate::log::init(); // the "WARP route:" lines, in `crate::log::path()`
+        println!("now: {:?}", measure_route());
+        let r = settle_route(&mut |i| println!("reconnecting ({i} of {ROUTE_TRIES})"), &|| false);
+        println!("settled: {r:?}");
+    }
 
     #[test]
     fn candidate_list() {

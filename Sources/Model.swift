@@ -149,6 +149,8 @@ enum WarpActivity: Equatable {
     case finishingSetup
     /// Turning WARP back on after that step.
     case reconnecting
+    /// WARP is on; reconnecting it (connect `i` of `n`) for a faster route (`Warp.settleRoute`).
+    case route(i: Int, n: Int)
     /// Putting Cloudflare's own setting back when the new one doesn't connect here.
     case restoringSettings
     case turningOff
@@ -168,6 +170,8 @@ enum WarpProblem: Equatable {
     case noAddress(tried: Int)
     /// WARP didn't come back on after the setup step.
     case reconnectFailed
+    /// WARP didn't come back on when Splitwire reconnected it for a faster route.
+    case routeFailed
 }
 
 /// Good news that stays until the user clicks OK (or starts another WARP action).

@@ -356,6 +356,8 @@ enum Warp {
         case noKey(String)
         /// WARP didn't come back on after the setup step.
         case reconnectFailed
+        /// WARP didn't come back on when reconnected for a faster route.
+        case routeFailed
 
         /// What the card shows; nil for `noKey`, which is the hotspot card (`needsHotspot`).
         var problem: WarpProblem? {
@@ -364,6 +366,7 @@ enum Warp {
             case .refused(let out): return Warp.classifyRefusal(out)
             case .noKey: return nil
             case .reconnectFailed: return .reconnectFailed
+            case .routeFailed: return .routeFailed
             }
         }
     }
@@ -425,6 +428,263 @@ enum Warp {
         // One last look: a connection that came up while the last status was being read counts
         // (else the caller tears down a tunnel that just worked).
         return status() == "Connected"
+    }
+
+    // MARK: The route WARP lands on
+    //
+    // On the network this was built on, WARP's traffic takes one of two routes: Cloudflare in
+    // Singapore (about 85 ms round trips) or in Marseille (about 140 ms, and much further from
+    // Asian game and web servers). The upstream picks the link from the packets' addresses and
+    // ports, so the route is fixed for one local port and endpoint. WARP keeps its local port
+    // across reconnects to the same endpoint, so a plain reconnect lands on the same route; a
+    // change to the endpoint setting gets it a new port (measured 2026-12-03). So after
+    // connecting, Splitwire times the tunnel, and while the route is slower than one it has seen,
+    // switches the endpoint away and back and reconnects (`reroll`). The user's endpoint stays.
+    // Same rules as `settle_route` in windows/core/src/warp.rs.
+
+    /// The tunnel's round trip (the fastest of a few TCP connects to Cloudflare's edge through
+    /// it: WARP answers TCP at the Cloudflare city it exits in) and that city's code ("SIN").
+    struct Route: Equatable {
+        let ms: Int
+        let colo: String?
+        var text: String { "\(ms) ms via \(colo ?? "an unknown city")" }
+    }
+
+    /// Connects WARP makes at most to find a fast route (the first included).
+    static let routeTries = 8
+    /// Connects before a route can be kept while only one city is known: three alike say a little
+    /// (all slow 1 time in 8 where two routes are equally likely), two say less.
+    static let routeSamples = 3
+    /// A route this fast is kept at once: the nearest Cloudflare city, nothing to gain.
+    static let nearMS = 50
+    /// No reconnect starts after this, so the switch isn't held for minutes where connects are slow.
+    static let routeBudget: TimeInterval = 60
+    /// How long the cities seen are remembered: a fresh draw knows at once whether it landed on
+    /// the fast one.
+    static let routeMemory: TimeInterval = 24 * 3600
+    private static let routesDefaultsKey = "warpRoutes"
+    private static let routesSavedDefaultsKey = "warpRoutesSaved"
+
+    /// The city in a Cloudflare reply: the suffix of its "CF-RAY: a644195988a3dc97-SIN" header
+    /// (plain HTTP to 1.1.1.1 gets a redirect, which carries one too), else a "colo=" line.
+    static func colo(in reply: String) -> String? {
+        let lines = reply.components(separatedBy: .newlines)
+        var found: String?
+        for l in lines {
+            guard let colon = l.firstIndex(of: ":") else { continue }
+            guard l[..<colon].trimmingCharacters(in: .whitespaces).caseInsensitiveCompare("cf-ray") == .orderedSame else { continue }
+            let value = l[l.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            if let dash = value.lastIndex(of: "-") { found = String(value[value.index(after: dash)...]) }
+            break
+        }
+        if found == nil {
+            found = lines.first(where: { $0.hasPrefix("colo=") }).map { String($0.dropFirst(5)).trimmingCharacters(in: .whitespaces) }
+        }
+        guard let c = found, !c.isEmpty, c.count <= 5, c.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else { return nil }
+        return c
+    }
+
+    /// As good as the best route seen: within 15 % (and 10 ms, for noise) of its round trip.
+    static func asGood(_ ms: Int, _ best: Int) -> Bool { ms <= best * 115 / 100 + 10 }
+
+    /// The cities seen, each with its fastest round trip (one timing can be noisy: a route
+    /// measured 84 ms on one connect and 177 ms on another), from this run and remembered ones.
+    struct Seen: Equatable {
+        var cities: [String: Int] = [:]
+        /// The fastest timing with no city known.
+        var unknown: Int?
+        /// Cities seen in this run (the others are remembered).
+        var here: Set<String> = []
+
+        mutating func add(_ r: Route) {
+            guard let c = r.colo else { unknown = min(unknown ?? r.ms, r.ms); return }
+            cities[c] = min(cities[c] ?? r.ms, r.ms)
+            here.insert(c)
+        }
+
+        var best: Int? { (Array(cities.values) + (unknown.map { [$0] } ?? [])).min() }
+
+        /// How fast `r`'s route is: its city's best, or its own timing if the city is unknown.
+        func speed(_ r: Route) -> Int { r.colo.flatMap { cities[$0] } ?? r.ms }
+
+        /// Forget remembered cities this run never reached: another network, or routes gone.
+        mutating func dropUnreached() { cities = cities.filter { here.contains($0.key) } }
+
+        /// The remembered cities, unless saved more than `routeMemory` ago (or in the future).
+        static func remembered(_ cities: [String: Int]?, saved: Date?, now: Date = Date()) -> Seen {
+            guard let cities, let saved, saved <= now, now.timeIntervalSince(saved) <= Warp.routeMemory else { return Seen() }
+            return Seen(cities: cities.filter { k, _ in !k.isEmpty && k.count <= 5 && k.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber) } })
+        }
+    }
+
+    /// Keep the route of connect `i` (1-based), `r`, already added to `seen`? When its city is
+    /// as good as the best seen, and either two cities are known (so it is the faster one) or
+    /// this is the `routeSamples`th connect. With no city known: when it is a fifth faster than
+    /// every timing before (`bestBefore`), or from that connect on, as good as the best.
+    static func keepRoute(_ i: Int, _ r: Route, seen: Seen, bestBefore: Int?) -> Bool {
+        let good = asGood(seen.speed(r), seen.best ?? r.ms)
+        if r.colo == nil {
+            return bestBefore.map { r.ms * 100 <= $0 * 80 } == true || (i >= routeSamples && good)
+        }
+        return good && (seen.cities.count >= 2 || i >= routeSamples)
+    }
+
+    /// A TCP connection to `ip:port`, or nil if it doesn't come up within `timeout` seconds.
+    private static func tcpConnect(_ ip: String, _ port: UInt16, timeout: Int32) -> Int32? {
+        let fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+        guard fd >= 0 else { return nil }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        guard inet_pton(AF_INET, ip, &addr.sin_addr) == 1 else { close(fd); return nil }
+        let flags = fcntl(fd, F_GETFL)
+        _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        let r = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+        }
+        if r != 0 {
+            guard errno == EINPROGRESS else { close(fd); return nil }
+            var p = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+            var err: Int32 = 0
+            var len = socklen_t(MemoryLayout<Int32>.size)
+            guard poll(&p, 1, timeout * 1000) == 1,
+                  getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0, err == 0 else { close(fd); return nil }
+        }
+        _ = fcntl(fd, F_SETFL, flags)
+        return fd
+    }
+
+    /// Sends a plain GET to Cloudflare on `fd` and returns the reply's headers (what arrived
+    /// within 3 s).
+    private static func cloudflareReply(_ fd: Int32) -> String {
+        let req = Array("GET /cdn-cgi/trace HTTP/1.1\r\nHost: 1.1.1.1\r\nConnection: close\r\n\r\n".utf8)
+        guard req.withUnsafeBytes({ write(fd, $0.baseAddress, $0.count) }) == req.count else { return "" }
+        var reply = [UInt8]()
+        var buf = [UInt8](repeating: 0, count: 2048)
+        let deadline = Date().addingTimeInterval(3)
+        while reply.count < 8192 {
+            let left = Int32(max(0, deadline.timeIntervalSinceNow) * 1000)
+            var p = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            guard left > 0, poll(&p, 1, left) == 1 else { break }
+            let n = buf.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
+            guard n > 0 else { break }
+            reply.append(contentsOf: buf[0..<n])
+            if String(decoding: reply, as: UTF8.self).contains("\r\n\r\n") { break } // the headers are in
+        }
+        return String(decoding: reply, as: UTF8.self)
+    }
+
+    /// Times the route WARP is on now: nil if Cloudflare's edge can't be reached through it.
+    static func measureRoute() -> Route? {
+        var best: TimeInterval?
+        var colo: String?
+        // The first connects after WARP comes up are often slow (up to about 1 s): a moment to
+        // settle, then the fastest of six counts.
+        usleep(500_000)
+        for i in 0..<6 {
+            let started = Date()
+            guard let fd = tcpConnect("1.1.1.1", 80, timeout: 3) else { continue }
+            let took = Date().timeIntervalSince(started)
+            best = min(best ?? took, took)
+            if i == 5 || (colo == nil && i >= 1) { colo = Warp.colo(in: cloudflareReply(fd)) ?? colo }
+            close(fd)
+        }
+        return best.map { Route(ms: Int(($0 * 1000).rounded()), colo: colo) }
+    }
+
+    /// Reconnects WARP on a new route: off, the endpoint setting changed to another candidate
+    /// and straight back to `endpoint` (WARP then takes a new local port), on. nil if WARP
+    /// refused to connect, or its endpoint didn't go back (then it stays off: not left on an
+    /// address the user didn't choose); else whether it connected.
+    private static func reroll(_ endpoint: String) -> Bool? {
+        cmd(["disconnect"])
+        cmd(["tunnel", "endpoint", "set", candidates.first(where: { $0 != endpoint }) ?? candidates[0]])
+        var back: String?
+        for _ in 0..<2 where back != endpoint {
+            cmd(["tunnel", "endpoint", "set", endpoint])
+            back = endpointOverride()
+        }
+        guard back == endpoint else {
+            Log.write("WARP route: the endpoint reads \(back ?? "none") after putting back \(endpoint)")
+            return nil
+        }
+        if connect() != nil { return nil }
+        return waitConnected(30)
+    }
+
+    /// Draws after which a remembered city never reached counts as gone (another network): with
+    /// two routes equally likely, a city still there is missed 1 time in 32.
+    static let forgetAfter = 5
+
+    /// Forget the remembered cities a run of `draws` connects never reached? Not on a run cut
+    /// short (by `routeBudget`, on a network where connects are slow).
+    static func forgetUnreached(draws: Int) -> Bool { draws >= forgetAfter }
+
+    /// WARP is connected: unless it isn't carrying all traffic, its route is near (`nearMS`) or
+    /// `keepRoute` takes it, reroll and look again, at most `routeTries` connects and
+    /// `routeBudget` in all. The cities seen are remembered for the next time. `progress(i, n)`
+    /// before each reconnect. nil when WARP ends connected, else `.routeFailed`.
+    static func settleRoute(progress: (Int, Int) -> Void) -> Failure? {
+        let info = settingsInfo()
+        guard status() == "Connected", fullTunnel(info.mode) == true else { return nil }
+        // Rerolling sets the endpoint, so only where it is already set (by the search: a network
+        // that blocks WARP's own addresses). On WARP's own addresses (an open network, often over
+        // MASQUE) the route is left as it is.
+        guard let endpoint = info.endpoint else { return nil }
+        guard var now = measureRoute() else {
+            Log.write("WARP route: Cloudflare's edge didn't answer through the tunnel; not measured")
+            return nil
+        }
+        if now.ms <= nearMS {
+            Log.write("WARP route: \(now.text) (near; keeping it)")
+            return nil
+        }
+        let defaults = UserDefaults.standard
+        var seen = Seen.remembered(defaults.dictionary(forKey: routesDefaultsKey) as? [String: Int],
+                                   saved: defaults.object(forKey: routesSavedDefaultsKey) as? Date)
+        if !seen.cities.isEmpty {
+            Log.write("WARP route: remembered " + seen.cities.sorted { $0.value < $1.value }.map { "\($0.key) \($0.value) ms" }.joined(separator: ", "))
+        }
+        let started = Date()
+        var kept = false
+        var i = 1
+        while true {
+            let before = seen.best
+            seen.add(now)
+            kept = keepRoute(i, now, seen: seen, bestBefore: before)
+            let slower = !asGood(seen.speed(now), seen.best ?? now.ms)
+            Log.write("WARP route: \(now.text) (connect \(i) of \(routeTries))" +
+                (kept ? "; keeping it" : slower ? "; slower than one seen, trying again" : "; trying another"))
+            if kept || i == routeTries { break }
+            if Date().timeIntervalSince(started) > routeBudget {
+                Log.write("WARP route: out of time after \(i) connects")
+                break
+            }
+            i += 1
+            progress(i, routeTries)
+            // It was connected a moment ago: a reconnect that doesn't come up gets a second go
+            // rather than leaving WARP off.
+            var up = false
+            for _ in 0..<2 where !up {
+                guard let connected = reroll(endpoint) else { return .routeFailed }
+                up = connected
+                if !up { Log.write("WARP route: reconnect \(i) did not come up; once more") }
+            }
+            guard up else { return .routeFailed }
+            guard let r = measureRoute() else {
+                Log.write("WARP route: not measured on connect \(i); keeping it")
+                return nil
+            }
+            now = r
+        }
+        if !kept {
+            Log.write("WARP route: keeping \(now.text) without a faster one")
+            if forgetUnreached(draws: i) { seen.dropUnreached() }
+        }
+        defaults.set(seen.cities, forKey: routesDefaultsKey)
+        defaults.set(Date(), forKey: routesSavedDefaultsKey)
+        return nil
     }
 
     /// Tries each candidate endpoint over WireGuard until WARP connects. Leaves WARP connected

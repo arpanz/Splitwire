@@ -71,6 +71,8 @@ function activityText(a) {
     case "finishing_setup":
       return "A one-time step so WARP also works on networks that block it. It can take up to a minute, and WARP may turn off and on.";
     case "reconnecting": return "Turning WARP back on…";
+    case "route":
+      return `WARP is on. Checking for a faster route: ${a.i} of ${a.n}. A few seconds each.`;
     case "restoring_settings": return "Putting WARP's own settings back…";
     default: return "";
   }
@@ -83,6 +85,7 @@ function activityLine(a) {
     case "trying": return a.i === 0 ? "Looking for an address that works…" : `Connecting… Trying other addresses: ${a.i} of ${a.n}. ${left(a.left_s)}`;
     case "finishing_setup": return "Finishing WARP's setup…";
     case "reconnecting": return "Turning WARP back on…";
+    case "route": return `Checking for a faster route: ${a.i} of ${a.n}…`;
     case "restoring_settings": return "Putting WARP's own settings back…";
     case "stopping": return "Stopping…";
     default: return "";
@@ -379,6 +382,9 @@ function problemView(s, p) {
     case "reconnect_failed":
       return { ...err, head: "WARP didn't come back on",
         sub: "Splitwire was finishing WARP's setup, and WARP didn't reconnect. Turn it on again.", card: { buttons: [B.connect] } };
+    case "route_failed":
+      return { ...err, head: "WARP didn't come back on",
+        sub: "Splitwire reconnected WARP to find a faster route, and WARP didn't reconnect. Turn it on again.", card: { buttons: [B.connect] } };
     case "keeps_other_setting":
       return { ...err, head: "Cloudflare WARP needs an update",
         sub: "Cloudflare WARP keeps connecting in a way this network blocks, so other addresses won't help.",

@@ -21,10 +21,10 @@ pub const STATES: &[&str] = &[
     "off", "starting", "on-mixed", "warp-on", "warp-connecting", "warp-trying", "warp-looking", "both-on",
     "warp-missing", "warp-downloading", "warp-download-hotspot", "warp-installing", "download-blocked", "download-signin",
     "install-failed", "install-busy", "install-no-password", "install-unsupported", "checking", "not-responding", "not-set-up", "setup-status", "refused",
-    "warp-setup", "warp-reconnecting", "warp-restoring", "hotspot", "hotspot-again", "hotspot-running", "hotspot-setup",
+    "warp-setup", "warp-reconnecting", "warp-route", "warp-restoring", "hotspot", "hotspot-again", "hotspot-running", "hotspot-setup",
     "hotspot-connected", "hotspot-not-set-up",
     "setup-done", "setup-done-on", "setup-done-waiting", "setup-done-off", "after-hotspot", "after-hotspot-connecting",
-    "no-address", "no-address-3", "reconnect-failed", "keeps-other", "disconnect-failed",
+    "no-address", "no-address-3", "reconnect-failed", "route-failed", "keeps-other", "disconnect-failed",
     "warp-partly", "warp-own", "stopping", "turning-off", "failed", "failed-av", "vpn", "vpn-warpfail", "many-sites",
     "flags-error", "update",
 ];
@@ -225,6 +225,7 @@ fn sample(name: &str) -> State {
         "refused" => s.warp.problem = Some(Problem::Refused { detail: Some("warp-cli connect failed.".into()) }),
         "warp-setup" => { warp_on(&mut s); s.warp.job = Some(WarpJob::Setup); s.warp.activity = act(Step::FinishingSetup); }
         "warp-reconnecting" => job(&mut s, WarpJob::Connect, Step::Reconnecting),
+        "warp-route" => job(&mut s, WarpJob::Connect, Step::Route { i: 2, n: splitwire_core::warp::ROUTE_TRIES }),
         "warp-restoring" => job(&mut s, WarpJob::Setup, Step::RestoringSettings),
         "hotspot" => hotspot(&mut s, 1),
         "hotspot-again" => hotspot(&mut s, 3),
@@ -269,6 +270,7 @@ fn sample(name: &str) -> State {
             s.warp.problem = Some(Problem::NoAddress { tried: 16, in_a_row: 3 });
         }
         "reconnect-failed" => s.warp.problem = Some(Problem::ReconnectFailed),
+        "route-failed" => s.warp.problem = Some(Problem::RouteFailed),
         "keeps-other" => s.warp.problem = Some(Problem::KeepsOtherSetting { version: Some("2025.9.558.0".into()) }),
         "disconnect-failed" => { warp_on(&mut s); s.warp.problem = Some(Problem::DisconnectFailed); }
         "warp-partly" => { warp_on(&mut s); s.warp.mode = Some("DnsOverHttps".into()); s.warp.full_tunnel = false; }

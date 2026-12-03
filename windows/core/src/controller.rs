@@ -70,6 +70,9 @@ pub enum Step {
     FinishingSetup,
     /// Turning WARP back on after that.
     Reconnecting,
+    /// WARP is on; reconnecting it (connect `i` of `n`) because the route it landed on is
+    /// slower than another it can land on (`warp::settle_route`).
+    Route { i: usize, n: usize },
     /// Putting WARP's own settings back (WireGuard didn't connect where MASQUE did).
     RestoringSettings,
     TurningOff,
@@ -151,6 +154,8 @@ pub enum Problem {
     NoAddress { tried: usize, in_a_row: u32 },
     /// WARP didn't come back on after Splitwire finished its setup.
     ReconnectFailed,
+    /// WARP didn't come back on when Splitwire reconnected it for a faster route.
+    RouteFailed,
     /// WARP kept dialing MASQUE although set to WireGuard.
     KeepsOtherSetting { version: Option<String> },
     /// WARP didn't confirm it turned off.
@@ -1721,7 +1726,8 @@ fn warp_connect_job(cx: &mut Ctx<'_>) -> Result<(), Fail> {
     if warp::wait_connected(warp::TRY_SECONDS, cx.stop) {
         crate::log!("WARP connected {} after {:.1} s",
             if saved.is_some() { "with the saved endpoint" } else { "on its own addresses" }, started.elapsed().as_secs_f32());
-        return rekey_if_fresh(cx);
+        rekey_if_fresh(cx)?;
+        return fastest_route(cx);
     }
     if cx.stopped() {
         return Err(Fail::Stopped);
@@ -1794,6 +1800,23 @@ fn rekey_if_fresh(cx: &mut Ctx<'_>) -> Result<(), Fail> {
     }
 }
 
+/// WARP has just connected: on to the fastest route it can land on (`warp::settle_route`).
+fn fastest_route(cx: &mut Ctx<'_>) -> Result<(), Fail> {
+    if cx.stopped() {
+        return Err(Fail::Stopped);
+    }
+    let stop = cx.stop;
+    let emit = &mut *cx.emit;
+    let n = warp::ROUTE_TRIES;
+    match warp::settle_route(&mut |i| emit(Event::Step(Step::Route { i, n })), stop) {
+        Ok(_) => Ok(()),
+        Err(why) => {
+            crate::log!("WARP: {why}");
+            if stop() { Err(Fail::Stopped) } else { Err(Fail::Problem(Problem::RouteFailed)) }
+        }
+    }
+}
+
 fn warp_find_job(cx: &mut Ctx<'_>) -> Result<(), Fail> {
     warp_search(cx)
 }
@@ -1817,7 +1840,7 @@ fn warp_search(cx: &mut Ctx<'_>) -> Result<(), Fail> {
     let stop = cx.stop;
     let emit = &mut *cx.emit;
     match warp::find_endpoint(n, &mut |i| emit(Event::Step(Step::trying(i, n))), stop) {
-        Ok(_) => Ok(()),
+        Ok(_) => fastest_route(cx),
         Err(SearchEnd::Stopped) => Err(Fail::Stopped),
         Err(SearchEnd::Refused(why)) => Err(refused(why)),
         Err(SearchEnd::DialsMasque(version)) => Err(Fail::Problem(Problem::KeepsOtherSetting { version })),
@@ -2661,7 +2684,7 @@ mod tests {
         assert_eq!(connect_seconds(16).div_ceil(60), 7);
         assert_eq!(Step::trying(3, 16), Step::Trying { i: 3, n: 16, left_s: 308 });
         assert!(Step::connecting(false).stoppable() && Step::trying(2, 16).stoppable());
-        for s in [Step::FinishingSetup, Step::Reconnecting, Step::RestoringSettings, Step::TurningOff, Step::Stopping] {
+        for s in [Step::FinishingSetup, Step::Reconnecting, Step::Route { i: 2, n: 4 }, Step::RestoringSettings, Step::TurningOff, Step::Stopping] {
             assert!(!s.stoppable(), "{s:?}");
         }
     }
@@ -2671,12 +2694,15 @@ mod tests {
     fn warp_json() {
         let a = Activity { step: Step::trying(3, 16), started_ms: 5 };
         assert_eq!(serde_json::to_string(&a).unwrap(), r#"{"kind":"trying","i":3,"n":16,"left_s":308,"started_ms":5}"#);
+        let a = Activity { step: Step::Route { i: 2, n: 4 }, started_ms: 5 };
+        assert_eq!(serde_json::to_string(&a).unwrap(), r#"{"kind":"route","i":2,"n":4,"started_ms":5}"#);
         let a = Activity { step: Step::FinishingSetup, started_ms: 5 };
         assert_eq!(serde_json::to_string(&a).unwrap(), r#"{"kind":"finishing_setup","started_ms":5}"#);
         let a = Activity { step: Step::Connecting { saved: true, max_s: 374 }, started_ms: 1 };
         assert_eq!(serde_json::to_string(&a).unwrap(), r#"{"kind":"connecting","saved":true,"max_s":374,"started_ms":1}"#);
         assert_eq!(serde_json::to_string(&Problem::NoAddress { tried: 16, in_a_row: 2 }).unwrap(), r#"{"kind":"no_address","tried":16,"in_a_row":2}"#);
         assert_eq!(serde_json::to_string(&Problem::ReconnectFailed).unwrap(), r#"{"kind":"reconnect_failed"}"#);
+        assert_eq!(serde_json::to_string(&Problem::RouteFailed).unwrap(), r#"{"kind":"route_failed"}"#);
         assert_eq!(serde_json::to_string(&Problem::DownloadBlocked { sign_in: true, detail: "x".into() }).unwrap(),
             r#"{"kind":"download_blocked","sign_in":true,"detail":"x"}"#);
         assert_eq!(serde_json::to_string(&Problem::KeepsOtherSetting { version: None }).unwrap(), r#"{"kind":"keeps_other_setting","version":null}"#);

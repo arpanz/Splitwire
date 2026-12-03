@@ -104,6 +104,8 @@ extension WarpActivity {
             return ("Finishing WARP's setup…", "A one-time step so WARP also works on networks that block it. It can take up to a minute, and WARP may turn off and on.", .indeterminate)
         case .reconnecting:
             return ("Finishing WARP's setup…", "Turning WARP back on…", .indeterminate)
+        case .route(let i, let n):
+            return ("Finding a faster route…", "WARP is on. Checking for a faster route: \(i) of \(n). A few seconds each.", .indeterminate)
         case .restoringSettings:
             return ("Finishing WARP's setup…", "Putting WARP's own settings back…", .indeterminate)
         case .turningOff:
@@ -308,6 +310,11 @@ extension AppModel {
                     situation: "W20", title: "WARP didn't come back on",
                     body: "Splitwire was finishing WARP's setup, and WARP didn't reconnect. Turn it on again.",
                     primary: .init(title: "Turn WARP on", action: .connect), tone: .problem, symbol: "exclamationmark.shield")
+            case .routeFailed:
+                return WarpCard(
+                    situation: "W20", title: "WARP didn't come back on",
+                    body: "Splitwire reconnected WARP to find a faster route, and WARP didn't reconnect. Turn it on again.",
+                    primary: .init(title: "Turn WARP on", action: .connect), tone: .problem, symbol: "exclamationmark.shield")
             case .downloadBlocked: break // only while WARP isn't installed
             }
         }
@@ -361,6 +368,7 @@ extension AppModel {
             switch a {
             case .trying(let i, let n, _) where i >= 1: warp = "WARP connecting (address \(i) of \(n))"
             case .finishingSetup, .reconnecting, .restoringSettings: warp = "finishing WARP's setup"
+            case .route(let i, let n): warp = "WARP finding a faster route (\(i) of \(n))"
             case .turningOff: warp = "WARP turning off"
             default: warp = "WARP connecting"
             }
@@ -389,6 +397,7 @@ extension AppModel {
             switch a {
             case .turningOff: return ("Turning WARP off…", false)
             case .finishingSetup, .reconnecting, .restoringSettings: return ("Finishing WARP's setup…", false)
+            case .route: return ("Finding a faster route…", false)
             default: return ("Connecting WARP…", false)
             }
         }
@@ -403,6 +412,7 @@ extension WarpActivity {
         case .connecting: return "W11"
         case .trying: return "W12"
         case .finishingSetup, .reconnecting, .restoringSettings: return "W15"
+        case .route: return "W11"
         case .turningOff: return "W14"
         }
     }
